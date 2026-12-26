@@ -184,6 +184,14 @@ class Check:
                     self.m.mav.mission_count_send(1, 1, len(items), M.MAV_MISSION_TYPE_MISSION)
                 continue
             if msg.get_type() == "MISSION_ACK":
+                if msg.type == M.MAV_MISSION_INVALID_SEQUENCE:
+                    # ArduPilot asks again for an item it has not heard
+                    # about within about 1 s, so on a slow link we answer
+                    # the same request twice and it reports the second copy
+                    # as out of sequence. The upload goes on (ground
+                    # stations ignore this ack too).
+                    self.results["mission_out_of_sequence_acks"] = self.results.get("mission_out_of_sequence_acks", 0) + 1
+                    continue
                 result = msg.type
                 break
             seq, cmd, lat, lon, alt = items[msg.seq]

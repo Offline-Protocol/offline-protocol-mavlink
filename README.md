@@ -437,7 +437,9 @@ on `main`:
   bridge A over TCP. A pymavlink ground station in the other namespace,
   through bridge B, checks: HEARTBEAT; ATTITUDE, SYS_STATUS,
   GLOBAL_POSITION_INT and GPS_RAW_INT after REQUEST_DATA_STREAM; a 5-item
-  mission uploads with MISSION_ACK accepted and reads back with 5 items,
+  mission uploads with MISSION_ACK accepted (ArduPilot's out-of-sequence
+  acks for a re-requested item on the slow link are counted and ignored, as
+  ground stations do) and reads back with 5 items,
   items 1 to 4 identical to what was sent (item 0 is home, which ArduPilot
   replaces with the vehicle's own position, so only its presence and
   command are checked); COMMAND_LONG DO_SET_MODE to GUIDED is acknowledged
