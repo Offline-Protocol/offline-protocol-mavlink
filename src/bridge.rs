@@ -13,6 +13,7 @@ use crate::frame::{parse_one, Frame, UnknownPolicy};
 use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
 use crate::mesh::streams::{Admission, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
+use crate::reorder::{Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
 use crate::scheduler::{Limits, PeerQueue};
 use crate::wire;
@@ -46,6 +47,8 @@ pub struct Counters {
 struct Peer {
     queue: PeerQueue,
     linked: bool,
+    seq: Sequencer,
+    reorder: Reorder,
 }
 
 struct State {
@@ -59,17 +62,22 @@ struct State {
     nolink: NoLinkTelemetry,
     command_ttl_ms: u64,
     telemetry_ttl_ms: u64,
+    session: u64,
+    reorder_hold: Duration,
     counters: Counters,
 }
 
 impl State {
     fn peer(&mut self, address: &str, now: Instant) -> &mut Peer {
         let limits = self.limits;
+        let (session, hold) = (self.session, self.reorder_hold);
         self.peers
             .entry(address.to_string())
             .or_insert_with(|| Peer {
                 queue: PeerQueue::new(limits, now),
                 linked: false,
+                seq: Sequencer::new(session),
+                reorder: Reorder::new(hold),
             })
     }
 
@@ -139,17 +147,25 @@ impl State {
             warn!(peer = %from, "batch from an address that is not allowed; dropped");
             return;
         }
-        let frames = match wire::decode(content) {
-            Ok((_, frames)) => frames,
+        let (kind, header, frames) = match wire::decode(content) {
+            Ok(b) => b,
             Err(_) => {
                 self.counters.malformed += 1;
                 return;
             }
         };
-        if !self.peers.contains_key(&from) {
-            self.peer(&from, now);
+        let ready = self
+            .peer(&from, now)
+            .reorder
+            .accept(kind, header, frames, now);
+        for frames in ready {
+            self.deliver(&from, frames, now);
         }
-        let source = Source::Peer(from);
+    }
+
+    /// Writes frames that came from a mesh peer to the local endpoints.
+    fn deliver(&mut self, from: &str, frames: Vec<Vec<u8>>, now: Instant) {
+        let source = Source::Peer(from.to_string());
         let endpoint_ids: Vec<u32> = self.endpoints.keys().copied().collect();
         for bytes in frames {
             let Some(frame) = parse_one(&bytes) else {
@@ -175,6 +191,15 @@ impl State {
             NoLinkTelemetry::Reliable => Some(self.telemetry_ttl_ms),
             NoLinkTelemetry::Drop => None,
         };
+        let mut ready = Vec::new();
+        for (address, peer) in self.peers.iter_mut() {
+            for frames in peer.reorder.tick(now) {
+                ready.push((address.clone(), frames));
+            }
+        }
+        for (from, frames) in ready {
+            self.deliver(&from, frames, now);
+        }
         for (address, peer) in self.peers.iter_mut() {
             for batch in peer.queue.poll(now, &self.policy) {
                 let mode = match batch.kind {
@@ -191,7 +216,8 @@ impl State {
                         }
                     }
                 };
-                let content = wire::encode(batch.kind, &batch.frames);
+                let header = peer.seq.stamp(batch.kind);
+                let content = wire::encode(batch.kind, header, &batch.frames);
                 let _ = engine.send(Command::Send {
                     peer: address.clone(),
                     content,
@@ -228,6 +254,10 @@ impl State {
                 expired = s.expired,
                 frames_out = s.frames_out,
                 bytes_out = s.bytes_out,
+                held = p.reorder.stats.held,
+                skipped = p.reorder.stats.skipped,
+                late = p.reorder.stats.late,
+                stale = p.reorder.stats.stale,
                 "peer stats"
             );
         }
@@ -314,6 +344,11 @@ pub async fn run(config: Config) -> Result<()> {
         nolink: t.telemetry_without_direct_link,
         command_ttl_ms: t.command_ttl_ms,
         telemetry_ttl_ms: t.telemetry_ttl_ms,
+        session: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        reorder_hold: Duration::from_millis(t.reorder_hold_ms),
         counters: Counters::default(),
     };
     for a in &allowed {

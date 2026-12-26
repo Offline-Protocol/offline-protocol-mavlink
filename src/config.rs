@@ -204,6 +204,10 @@ pub struct TrafficConfig {
     /// Window in which an identical frame is treated as a duplicate.
     #[serde(default = "d_dedup")]
     pub dedup_window_ms: u64,
+    /// How long a reliable batch that arrived early waits for the ones sent
+    /// before it, before the bridge gives up on them and moves on.
+    #[serde(default = "d_reorder_hold")]
+    pub reorder_hold_ms: u64,
     /// Per-message rates in Hz, by name or numeric id. 0 means never send.
     #[serde(default)]
     pub rates: BTreeMap<String, f64>,
@@ -259,6 +263,9 @@ fn d_qcap() -> usize {
 }
 fn d_true() -> bool {
     true
+}
+fn d_reorder_hold() -> u64 {
+    2000
 }
 fn d_dedup() -> u64 {
     1_000

@@ -11,6 +11,7 @@ pub mod endpoint;
 pub mod frame;
 pub mod mesh;
 pub mod policy;
+pub mod reorder;
 pub mod router;
 pub mod scheduler;
 pub mod wire;

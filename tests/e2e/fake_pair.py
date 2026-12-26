@@ -113,8 +113,23 @@ def main():
         t.start()
 
     g = mavutil.mavlink_connection(args.gcs, source_system=255, source_component=190)
+    rejected = {}
     if args.signing:
         g.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
+        # Record which message ids fail verification (pymavlink returns
+        # them as BAD_DATA, which recv_match would otherwise skip silently).
+        orig_recv = g.recv_msg
+
+        def recv_hook():
+            m = orig_recv()
+            if m is not None and m.get_type() == "BAD_DATA":
+                d = bytes(m.data)
+                if len(d) > 9 and d[0] == 0xFD:
+                    mid = d[7] | (d[8] << 8) | (d[9] << 16)
+                    rejected[mid] = rejected.get(mid, 0) + 1
+            return m
+
+        g.recv_msg = recv_hook
 
     deadline = time.time() + args.timeout
 
@@ -180,7 +195,7 @@ def main():
         # pymavlink rejects frames whose signature does not verify; count them.
         bad = g.mav.signing.badsig_count if hasattr(g.mav.signing, "badsig_count") else 0
         good = getattr(g.mav.signing, "goodsig_count", None)
-        log("signing: good=%s bad=%s" % (good, bad))
+        log("signing: good=%s bad=%s rejected by message id=%s" % (good, bad, rejected))
         if bad:
             fail("%d frames failed signature verification after crossing the mesh" % bad)
         if good is not None and good == 0:
