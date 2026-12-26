@@ -27,6 +27,37 @@ Open the port on the firewall of the listening side:
 sudo ufw allow 14600/tcp       # or the equivalent nftables/iptables rule
 ```
 
+### Keeping clocks in sync
+
+The SDK judges message expiry by the receiver's clock. op-mavlink allows
+for a difference between the two bridges' clocks (it measures it and adds
+it to the expiry it stamps), and CI tests a two-minute difference. Keeping
+the clocks in sync is still better: a bridge cannot allow for a difference
+before it has heard from the peer, and logs are easier to compare. A
+companion computer with no real-time clock (Raspberry Pi) has the wrong
+time after every power cycle until something sets it.
+
+Over the same IP link the bridges use, chrony can serve time from the
+ground station to the vehicle. On the ground station (`/etc/chrony/chrony.conf`):
+
+```text
+local stratum 8
+allow 10.42.0.0/24
+```
+
+On the companion computer:
+
+```text
+server 10.42.0.1 iburst
+makestep 1 -1
+```
+
+`makestep 1 -1` lets chrony step the clock at any time instead of slewing
+it slowly, which matters when it starts minutes off. Open UDP 123 on the
+ground station's firewall. A GPS receiver with PPS on the companion
+computer (gpsd and chrony's `refclock`) works without the ground station.
+Neither setup is tested in CI.
+
 ### Store keys
 
 With the Debian package, the key is generated at install time in
@@ -73,7 +104,8 @@ For a Raspberry Pi or Jetson wired to the flight controller's TELEM port.
    enable the UART (`raspi-config`, Interface Options, Serial Port: login
    shell no, hardware yes).
 2. Install the arm64 or armhf package:
-   `sudo dpkg -i op-mavlink_0.1.0_arm64.deb`.
+   `sudo apt install ./op-mavlink_0.1.1-1_arm64.deb` (`armhf` for 32-bit
+   Raspberry Pi OS).
 3. Edit `/etc/op-mavlink/op-mavlink.toml`:
 
    ```toml
@@ -221,16 +253,22 @@ takes off, all through the bridges.
 
 Use this to try the bridge with no hardware, the same way CI does.
 
-On the vehicle side:
+On the vehicle side (Linux x86_64; this is the prebuilt Copter stable
+binary CI uses, with the default parameters from the same ArduPilot commit):
 
 ```bash
-# Prebuilt ArduPilot Copter SITL
-curl -fsSLO https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/arducopter
-chmod +x arducopter
+base=https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu
+curl -fsSLO "$base/arducopter" && chmod +x arducopter
+commit="$(curl -fsSL "$base/git-version.txt" | head -1 | awk '{print $2}')"
 curl -fsSL -o copter.parm \
-  https://raw.githubusercontent.com/ArduPilot/ardupilot/master/Tools/autotest/default_params/copter.parm
-./arducopter --model + --speedup 1 --defaults copter.parm -I0 --home -35.363261,149.165230,584,353
+  "https://raw.githubusercontent.com/ArduPilot/ardupilot/$commit/Tools/autotest/default_params/copter.parm"
+./arducopter --model + --speedup 1 --defaults copter.parm -I0 --serial0 tcp:0 \
+  --home -35.363261,149.165230,584,353
 ```
+
+`--serial0 tcp:0` puts SITL's first MAVLink port on TCP 5760 and makes it
+wait for a connection there. It prints `Waiting for connection ... on TCP
+port 5760`; start the bridge then.
 
 with the bridge's endpoint:
 
@@ -254,6 +292,31 @@ PYTHON=.venv/bin/python tests/e2e/run.sh sitl target/release/op-mavlink ./arduco
 `run.sh fake target/release/op-mavlink clean` does the same with a
 pymavlink vehicle instead of SITL.
 
+### Without SITL: the fake vehicle
+
+`tests/e2e/fake_pair.py` (also in the release tarball) plays a vehicle that
+sends HEARTBEAT and 50 Hz ATTITUDE and answers COMMAND_LONG, and a ground
+station that checks what arrives. It needs `pip install pymavlink`. Point
+the vehicle at the vehicle bridge's endpoint and the ground station at the
+ground bridge's endpoint:
+
+| Vehicle bridge endpoint | `--vehicle` |
+|---|---|
+| `udp-server` on 127.0.0.1:14551 | `udpout:127.0.0.1:14551` |
+| `tcp-client` to 127.0.0.1:5760 (as in the README quickstart) | `tcpin:127.0.0.1:5760` |
+| `serial` on a pty | the other end of the pty, for example `/tmp/ttyVehicle` |
+
+```bash
+# vehicle side, runs until Ctrl-C
+python3 tests/e2e/fake_pair.py --role vehicle --vehicle tcpin:127.0.0.1:5760
+# ground side, prints PASS or FAIL
+python3 tests/e2e/fake_pair.py --role gcs --gcs udpout:127.0.0.1:14560
+```
+
+With `tcpin:` the fake vehicle listens and the bridge's `tcp-client`
+endpoint connects to it, just as it would to SITL. Start the vehicle first,
+or wait for the bridge's next retry (every 2 s).
+
 ## Recipe 6: Several vehicles and one ground station
 
 Give every vehicle a unique MAVLink system id (ArduPilot `SYSID_THISMAV`)
@@ -276,22 +339,50 @@ Each drone bridge allows only the ground bridge. Commands addressed to
 system 2 go only to the bridge where system 2 was heard; broadcast traffic
 goes to all. Budgets are per peer, so the ground side's total is the sum.
 
-If vehicles cannot all reach the ground station directly, a vehicle or mast
-in the middle can run a bridge that holds streams to both sides
-([examples/relay.toml](../examples/relay.toml)). Relaying is the SDK's job:
-the middle bridge forwards nothing itself. Set it up like this:
+## Recipe 6b: A relay in the middle
 
-- The relay bridge listens and allows both end addresses.
-- Each end bridge dials the relay (`host` plus `address`) and lists the far
-  end as a peer by `address` only, with no `host`, since it cannot reach it
-  directly. That entry is what tells the bridge to send to the far end.
-- The relay needs no MAVLink endpoint of its own beyond the placeholder in
-  the example, and the end bridges allow it simply by listing it as a peer.
+If a vehicle cannot reach the ground station directly, a vehicle or mast in
+the middle can run a bridge that holds streams to both sides
+([examples/relay.toml](../examples/relay.toml)). Relaying is the SDK's job:
+the SDK on the relay passes the end bridges' encrypted messages along, and
+the relay bridge itself takes part in no MAVLink. Set it up like this:
+
+- The relay bridge listens, lists both end addresses in
+  `mesh.relay_allow`, and has no `[[endpoint]]`. `relay_allow` lets those
+  addresses hold a stream so the SDK can forward through it, and nothing
+  else: the relay neither sends them MAVLink nor accepts any from them.
+- Each end bridge dials the relay with `host`, `address` and
+  `mavlink = false`, and lists the far end as a peer by `address` only, with
+  no `host`, since it cannot reach it directly. That entry is what tells the
+  bridge to send to the far end.
+
+```toml
+# air.toml (the ground side is the mirror image)
+[[mesh.peers]]
+address = "off1...ground"           # the far end: MAVLink peer, no host
+
+[[mesh.peers]]
+host = "10.42.1.1:14600"            # the relay: stream only
+address = "off1...relay"
+mavlink = false
+```
+
+```toml
+# relay.toml
+[mesh]
+listen = "0.0.0.0:14600"
+relay_allow = ["off1...air", "off1...ground"]
+```
+
+Without `mavlink = false` the end bridges would treat the relay as a
+MAVLink peer: every broadcast frame would also be sent to it (so the first
+hop carries everything twice), and the relay could send commands to the
+vehicle. 0.1.0 had no way to say this; set it when you upgrade.
 
 CI runs exactly this chain, with one relay bridge between two network
-namespaces that have no IP path to each other (`tests/e2e/relay.sh`).
-Command round trips are about 250 to 400 ms on a clean link and 1.2 to
-1.6 s on a 64 kbit/s link. Chains with more than one relay are not tested.
+namespaces that have no IP path to each other (`tests/e2e/relay.sh`), and
+checks that the relay received no MAVLink and that neither end queued any
+for it. In those runs a command through the relay was acknowledged in 0.2 to 0.5 s on a clean link and 0.9 to 1.4 s on the constrained one (64 kbit/s, 50 ms delay, 1% loss per hop). Chains with more than one relay are not tested.
 Telemetry toward a peer with no direct stream goes through acknowledged
 delivery with a 3 s expiry (`telemetry_without_direct_link`), so keep the
 rates low on relayed paths.

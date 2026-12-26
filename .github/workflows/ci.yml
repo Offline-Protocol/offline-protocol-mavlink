@@ -42,6 +42,8 @@ jobs:
           python3 -m venv .venv && .venv/bin/pip install -q pymavlink pyserial
           cargo build
           tests/e2e/loopback.sh target/debug/op-mavlink .venv/bin/python
+      - name: README quickstart, as written (fake vehicle)
+        run: tests/e2e/quickstart.sh target/debug/op-mavlink .venv/bin/python
 
   msrv:
     name: minimum Rust version (1.89)
@@ -149,6 +151,38 @@ jobs:
         with:
           name: e2e-relay-${{ matrix.link }}-logs
           path: ${{ runner.temp }}/e2e/*.log
+          retention-days: 7
+
+  e2e-restart:
+    name: e2e bridge restarts (clock set back, session file lost, ground bridge down)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-linux-x86_64
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 faketime >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink pyserial
+      - name: Restart each bridge and check the link comes back
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/restart.sh bin/op-mavlink
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-restart-logs
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/*.jsonl
+            ${{ runner.temp }}/e2e/phases.txt
+            ${{ runner.temp }}/e2e/report-*.json
           retention-days: 7
 
   e2e-sitl:

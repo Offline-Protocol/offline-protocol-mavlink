@@ -7,13 +7,14 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::clock::{PeerClock, WARN_MS};
 use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
 use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
 use crate::mesh::streams::{Admission, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
-use crate::reorder::{Reorder, Sequencer};
+use crate::reorder::{next_session, Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
 use crate::scheduler::{Limits, PeerQueue};
 use crate::wire;
@@ -49,6 +50,16 @@ struct Peer {
     linked: bool,
     seq: Sequencer,
     reorder: Reorder,
+    clock: PeerClock,
+    /// Clock offset last warned about.
+    clock_warned: Option<i64>,
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 struct State {
@@ -78,6 +89,8 @@ impl State {
                 linked: false,
                 seq: Sequencer::new(session),
                 reorder: Reorder::new(hold),
+                clock: PeerClock::default(),
+                clock_warned: None,
             })
     }
 
@@ -144,7 +157,7 @@ impl State {
     fn on_mesh(&mut self, from: String, content: &str, now: Instant) {
         if !self.admission.admits(&from) {
             self.counters.refused_senders += 1;
-            warn!(peer = %from, "batch from an address that is not allowed; dropped");
+            warn!(peer = %from, "batch from an address that is not allowed to exchange MAVLink; dropped");
             return;
         }
         let (kind, header, frames) = match wire::decode(content) {
@@ -154,10 +167,30 @@ impl State {
                 return;
             }
         };
-        let ready = self
-            .peer(&from, now)
-            .reorder
-            .accept(kind, header, frames, now);
+        if kind == wire::Kind::Reliable {
+            debug!(peer = %from, batch = header.batch, reliable = header.reliable, frames = frames.len(), "reliable batch in");
+        }
+        let peer = self.peer(&from, now);
+        let ready = peer.reorder.accept(kind, header, frames, now);
+        if peer.reorder.session() == Some(header.session) {
+            peer.clock
+                .sample(header.session, header.sent_ms, wall_ms(), now);
+            if let Some(ahead) = peer.clock.ahead_ms(now) {
+                let worth = peer.clock.settled(now)
+                    && ahead.abs() >= WARN_MS
+                    && peer
+                        .clock_warned
+                        .is_none_or(|w| (w - ahead).abs() >= WARN_MS.max(ahead.abs() / 10));
+                if worth {
+                    peer.clock_warned = Some(ahead);
+                    warn!(
+                        peer = %from,
+                        ahead_ms = ahead,
+                        "this peer's clock differs from ours; message expiry is adjusted for it, but keep the clocks in sync (see docs/TROUBLESHOOTING.md)"
+                    );
+                }
+            }
+        }
         for frames in ready {
             self.deliver(&from, frames, now);
         }
@@ -200,23 +233,31 @@ impl State {
         for (from, frames) in ready {
             self.deliver(&from, frames, now);
         }
+        let sent_ms = wall_ms();
         for (address, peer) in self.peers.iter_mut() {
+            // The SDK's expiry is judged by the receiver's clock: allow for
+            // how far ahead it is (see crate::clock).
+            let allowance = peer.clock.expiry_allowance_ms(now);
             for batch in peer.queue.poll(now, &self.policy) {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {
                         critical: batch.critical,
-                        ttl_ms: self.command_ttl_ms,
+                        ttl_ms: self.command_ttl_ms + allowance,
                     },
                     wire::Kind::Latest => {
                         if !peer.linked && fallback.is_none() {
                             continue;
                         }
                         SendMode::Telemetry {
-                            fallback_ttl_ms: fallback,
+                            fallback_ttl_ms: fallback.map(|t| t + allowance),
                         }
                     }
                 };
-                let header = peer.seq.stamp(batch.kind);
+                let mut header = peer.seq.stamp(batch.kind);
+                header.sent_ms = sent_ms;
+                if batch.kind == wire::Kind::Reliable {
+                    debug!(peer = %address, batch = header.batch, reliable = header.reliable, frames = batch.frames.len(), "reliable batch out");
+                }
                 let content = wire::encode(batch.kind, header, &batch.frames);
                 let _ = engine.send(Command::Send {
                     peer: address.clone(),
@@ -227,7 +268,7 @@ impl State {
         }
     }
 
-    fn log_stats(&self) {
+    fn log_stats(&mut self) {
         let c = &self.counters;
         info!(
             local_in = c.local_in,
@@ -242,7 +283,12 @@ impl State {
             endpoints = self.endpoints.len(),
             "stats"
         );
-        for (address, p) in &self.peers {
+        let now = Instant::now();
+        for (address, p) in self.peers.iter_mut() {
+            let clock = p
+                .clock
+                .ahead_ms(now)
+                .map_or_else(|| "unknown".to_string(), |v| v.to_string());
             let s = p.queue.stats;
             info!(
                 peer = %address,
@@ -260,6 +306,8 @@ impl State {
                 late = p.reorder.stats.late,
                 stale = p.reorder.stats.stale,
                 repeated = p.reorder.stats.repeated,
+                restarts = p.reorder.stats.restarts,
+                clock_ahead_ms = clock,
                 "peer stats"
             );
         }
@@ -285,14 +333,18 @@ pub async fn run(config: Config) -> Result<()> {
     info!(address = %engine.address, "this bridge's address");
 
     let allowed: HashSet<String> = config.allowed_addresses().into_iter().collect();
+    let relay: HashSet<String> = config.relay_addresses().into_iter().collect();
     let admission = Admission {
         allow: allowed.clone(),
+        relay: relay.clone(),
         any: config.mesh.allow_any_peer,
     };
     if admission.any {
         warn!("mesh.allow_any_peer is on: any device that reaches this bridge can exchange MAVLink with it");
+    } else if allowed.is_empty() && relay.is_empty() {
+        warn!("no peers are allowed (mesh.allow, mesh.relay_allow and mesh.peers[].address are empty): nothing will cross the mesh");
     } else if allowed.is_empty() {
-        warn!("no peers are allowed (mesh.allow and mesh.peers[].address are empty): nothing will cross the mesh");
+        info!(relayed = relay.len(), "relay only: this bridge holds streams for the SDK to forward through and exchanges no MAVLink");
     }
 
     let (link_tx, mut link_rx) = mpsc::unbounded_channel();
@@ -328,6 +380,20 @@ pub async fn run(config: Config) -> Result<()> {
         endpoint::spawn(e.clone(), i, ctx.clone());
     }
 
+    let session_file = config
+        .node
+        .data_dir
+        .join(format!("session-{}", config.node.name));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let (session, err) = next_session(&session_file, now_ms);
+    if let Some(e) = err {
+        warn!(file = %session_file.display(), error = %e, "cannot save the session id; if this bridge restarts with its clock set back, peers take a few seconds longer to accept its telemetry");
+    }
+    debug!(session, "session id");
+
     let t = &config.traffic;
     let now = Instant::now();
     let mut state = State {
@@ -346,10 +412,7 @@ pub async fn run(config: Config) -> Result<()> {
         nolink: t.telemetry_without_direct_link,
         command_ttl_ms: t.command_ttl_ms,
         telemetry_ttl_ms: t.telemetry_ttl_ms,
-        session: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0),
+        session,
         reorder_hold: Duration::from_millis(t.reorder_hold_ms),
         counters: Counters::default(),
     };
@@ -406,8 +469,15 @@ pub async fn run(config: Config) -> Result<()> {
             Some(link) = link_rx.recv() => {
                 let now = Instant::now();
                 match link {
-                    LinkEvent::Up(p) => state.peer(&p, now).linked = true,
-                    LinkEvent::Down(p) => state.peer(&p, now).linked = false,
+                    // Only MAVLink peers are tracked; a relay's stream is
+                    // the SDK's business.
+                    LinkEvent::Up(p) if state.admission.admits(&p) => state.peer(&p, now).linked = true,
+                    LinkEvent::Down(p) => {
+                        if let Some(peer) = state.peers.get_mut(&p) {
+                            peer.linked = false;
+                        }
+                    }
+                    LinkEvent::Up(_) => {}
                 }
             }
             _ = flush.tick() => state.flush(Instant::now(), &engine.commands),

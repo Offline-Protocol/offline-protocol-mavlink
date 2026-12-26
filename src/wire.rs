@@ -1,17 +1,24 @@
 //! How a batch of MAVLink frames travels inside one SDK message.
 //!
-//! The SDK's message content is text, so a batch is `opmav1:` followed by
+//! The SDK's message content is text, so a batch is `opmav2:` followed by
 //! standard base64 of:
 //!
 //! ```text
 //! kind      u8      1 = reliable, 2 = latest
-//! session   u64 BE  sender's start time in ms; a new value means it restarted
+//! session   u64 BE  sender's run id; a higher value means it restarted
+//!                   (see crate::reorder::next_session)
 //! batch     u64 BE  per-peer batch counter, every batch
 //! reliable  u64 BE  reliable batches: this batch's index among reliable
 //!                   batches; latest batches: how many reliable batches were
 //!                   sent before this one
+//! sent_ms   u64 BE  sender's wall clock when the batch was handed to the
+//!                   SDK, ms since the Unix epoch (see crate::clock)
 //! frames    repeated: len u16 BE, then len bytes (one whole MAVLink frame)
 //! ```
+//!
+//! Version 1 (`opmav1:`, op-mavlink 0.1.0) is the same without `sent_ms`.
+//! It is still read; it is no longer written, so 0.1.0 bridges ignore what
+//! 0.1.1 sends.
 //!
 //! Frames are the exact bytes read from the local endpoint. The counters let
 //! the receiver put batches back in the order they were sent, which signed
@@ -21,7 +28,15 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 
 /// Prefix of every batch this bridge sends.
-pub const PREFIX: &str = "opmav1:";
+pub const PREFIX: &str = "opmav2:";
+
+/// Prefix of batches from op-mavlink 0.1.0, still read.
+pub const PREFIX_V1: &str = "opmav1:";
+
+/// Whether SDK message content is one of this bridge's batches.
+pub fn is_ours(content: &str) -> bool {
+    content.starts_with(PREFIX) || content.starts_with(PREFIX_V1)
+}
 
 /// Batch kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,16 +50,20 @@ pub enum Kind {
 /// Ordering counters carried by every batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Header {
-    /// Sender start time in milliseconds since the Unix epoch.
+    /// Sender run id, higher for each run (see [`crate::reorder::next_session`]).
     pub session: u64,
     /// Per-peer batch counter.
     pub batch: u64,
     /// Reliable index (reliable batches) or reliable batches sent before
     /// this one (latest batches).
     pub reliable: u64,
+    /// Sender's wall clock at send, ms since the Unix epoch; 0 if unknown
+    /// (version 1 batches).
+    pub sent_ms: u64,
 }
 
-const HEADER_LEN: usize = 1 + 8 * 3;
+const HEADER_LEN_V1: usize = 1 + 8 * 3;
+const HEADER_LEN: usize = 1 + 8 * 4;
 
 /// Encodes frames into SDK message content.
 pub fn encode(kind: Kind, header: Header, frames: &[Vec<u8>]) -> String {
@@ -54,6 +73,7 @@ pub fn encode(kind: Kind, header: Header, frames: &[Vec<u8>]) -> String {
     raw.extend_from_slice(&header.session.to_be_bytes());
     raw.extend_from_slice(&header.batch.to_be_bytes());
     raw.extend_from_slice(&header.reliable.to_be_bytes());
+    raw.extend_from_slice(&header.sent_ms.to_be_bytes());
     for f in frames {
         debug_assert!(f.len() <= u16::MAX as usize);
         raw.extend_from_slice(&(f.len() as u16).to_be_bytes());
@@ -79,9 +99,15 @@ pub type Batch = (Kind, Header, Vec<Vec<u8>>);
 
 /// Decodes SDK message content into its frames.
 pub fn decode(content: &str) -> Result<Batch, DecodeError> {
-    let body = content.strip_prefix(PREFIX).ok_or(DecodeError::NotOurs)?;
+    let (body, header_len) = if let Some(b) = content.strip_prefix(PREFIX) {
+        (b, HEADER_LEN)
+    } else if let Some(b) = content.strip_prefix(PREFIX_V1) {
+        (b, HEADER_LEN_V1)
+    } else {
+        return Err(DecodeError::NotOurs);
+    };
     let raw = STANDARD.decode(body).map_err(|_| DecodeError::Malformed)?;
-    if raw.len() < HEADER_LEN {
+    if raw.len() < header_len {
         return Err(DecodeError::Malformed);
     }
     let u = |i: usize| u64::from_be_bytes(raw[i..i + 8].try_into().expect("8 bytes"));
@@ -89,9 +115,10 @@ pub fn decode(content: &str) -> Result<Batch, DecodeError> {
         session: u(1),
         batch: u(9),
         reliable: u(17),
+        sent_ms: if header_len == HEADER_LEN { u(25) } else { 0 },
     };
     let kind = raw[0];
-    let mut rest = &raw[HEADER_LEN..];
+    let mut rest = &raw[header_len..];
     let kind = match kind {
         1 => Kind::Reliable,
         2 => Kind::Latest,
@@ -124,6 +151,7 @@ mod tests {
             session: 1_700_000_000_000,
             batch: 42,
             reliable: u64::MAX - 1,
+            sent_ms: 1_800_000_000_123,
         };
         let s = encode(Kind::Latest, h, &frames);
         assert!(s.starts_with(PREFIX));
@@ -141,7 +169,7 @@ mod tests {
         assert_eq!(decode("opmav1:!!!"), Err(DecodeError::Malformed));
         let with_header = |kind: u8, tail: &[u8]| {
             let mut raw = vec![kind];
-            raw.extend_from_slice(&[0u8; 24]);
+            raw.extend_from_slice(&[0u8; 32]);
             raw.extend_from_slice(tail);
             format!("{PREFIX}{}", STANDARD.encode(raw))
         };
@@ -162,5 +190,30 @@ mod tests {
             decode(&with_header(1, &[0, 0])),
             Err(DecodeError::Malformed)
         );
+    }
+
+    #[test]
+    fn reads_version_1_batches() {
+        // As op-mavlink 0.1.0 wrote them: no sent_ms.
+        let mut raw = vec![2u8];
+        raw.extend_from_slice(&7u64.to_be_bytes());
+        raw.extend_from_slice(&8u64.to_be_bytes());
+        raw.extend_from_slice(&9u64.to_be_bytes());
+        raw.extend_from_slice(&[0, 2, 0xFD, 1]);
+        let s = format!("{PREFIX_V1}{}", STANDARD.encode(raw));
+        assert!(is_ours(&s));
+        let (kind, h, frames) = decode(&s).unwrap();
+        assert_eq!(kind, Kind::Latest);
+        assert_eq!(
+            h,
+            Header {
+                session: 7,
+                batch: 8,
+                reliable: 9,
+                sent_ms: 0
+            }
+        );
+        assert_eq!(frames, vec![vec![0xFD, 1]]);
+        assert!(!is_ours("opmav3:xx"));
     }
 }

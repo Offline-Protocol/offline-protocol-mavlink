@@ -69,6 +69,12 @@ pub struct MeshConfig {
     /// Addresses in `peers` are allowed automatically.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Addresses allowed to hold a peer stream with this bridge so the SDK
+    /// can forward through it, but not to exchange MAVLink with it. Use it
+    /// on a relay for the bridges it relays between, and on an end bridge
+    /// for a relay that dials it.
+    #[serde(default)]
+    pub relay_allow: Vec<String>,
     /// Accept any peer that proves an identity. For lab use only: anyone on
     /// the network could then send commands to your vehicle.
     #[serde(default)]
@@ -88,6 +94,7 @@ impl Default for MeshConfig {
             listen: None,
             peers: Vec::new(),
             allow: Vec::new(),
+            relay_allow: Vec::new(),
             allow_any_peer: false,
             max_streams: default_max_streams(),
         }
@@ -104,6 +111,11 @@ pub struct PeerConfig {
     /// The peer's address (`off1...`). When set, the stream must prove it.
     #[serde(default)]
     pub address: Option<String>,
+    /// Exchange MAVLink with this peer. Set to false for a relay: the stream
+    /// is held so the SDK can forward through it, but no MAVLink is sent to
+    /// it and none is accepted from it.
+    #[serde(default = "d_true")]
+    pub mavlink: bool,
 }
 
 /// One `[[endpoint]]` entry.
@@ -306,7 +318,11 @@ impl Config {
         if !name_ok {
             bail!("node.name must be 1-64 letters, digits, '-' or '_'");
         }
-        for addr in self.allowed_addresses() {
+        for addr in self
+            .allowed_addresses()
+            .iter()
+            .chain(&self.relay_addresses())
+        {
             if !addr.starts_with("off1") {
                 bail!("{addr:?} is not an Offline Protocol address (they start with off1)");
             }
@@ -315,9 +331,16 @@ impl Config {
             if p.host.is_none() && p.address.is_none() {
                 bail!("mesh.peers[{i}] needs a host, an address, or both");
             }
+            if !p.mavlink && p.address.is_none() {
+                bail!("mesh.peers[{i}] has mavlink = false and needs an address");
+            }
         }
-        if self.endpoints.is_empty() {
-            bail!("at least one [[endpoint]] is required");
+        let mavlink = self.allowed_addresses();
+        if let Some(a) = self.relay_addresses().iter().find(|a| mavlink.contains(a)) {
+            bail!("{a} is listed both as a MAVLink peer and as a relay only");
+        }
+        if self.endpoints.is_empty() && (!mavlink.is_empty() || self.mesh.allow_any_peer) {
+            bail!("at least one [[endpoint]] is required (only a relay with no MAVLink peers can have none)");
         }
         for (i, e) in self.endpoints.iter().enumerate() {
             let need = |ok: bool, what: &str| -> Result<()> {
@@ -356,10 +379,31 @@ impl Config {
         Ok(())
     }
 
-    /// Every address allowed to talk to this bridge.
+    /// Every address allowed to exchange MAVLink with this bridge.
     pub fn allowed_addresses(&self) -> Vec<String> {
         let mut v: Vec<String> = self.mesh.allow.clone();
-        v.extend(self.mesh.peers.iter().filter_map(|p| p.address.clone()));
+        v.extend(
+            self.mesh
+                .peers
+                .iter()
+                .filter(|p| p.mavlink)
+                .filter_map(|p| p.address.clone()),
+        );
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Addresses allowed to hold a peer stream but not to exchange MAVLink.
+    pub fn relay_addresses(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.mesh.relay_allow.clone();
+        v.extend(
+            self.mesh
+                .peers
+                .iter()
+                .filter(|p| !p.mavlink)
+                .filter_map(|p| p.address.clone()),
+        );
         v.sort();
         v.dedup();
         v
@@ -461,6 +505,36 @@ listen = "127.0.0.1:14550"
         let bad = MIN.replace("listen = \"127.0.0.1:14550\"", "");
         assert!(Config::parse(&bad).is_err());
         let bad = format!("{MIN}\n[traffic]\nunknown_option = 1\n");
+        assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn relay_peers_are_not_mavlink_peers() {
+        let text = format!(
+            "{MIN}\n[mesh]\nrelay_allow = [\"off1r2\"]\n[[mesh.peers]]\naddress = \"off1g\"\n[[mesh.peers]]\nhost = \"10.0.0.1:14600\"\naddress = \"off1r\"\nmavlink = false\n"
+        );
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.allowed_addresses(), vec!["off1g".to_string()]);
+        assert_eq!(
+            c.relay_addresses(),
+            vec!["off1r".to_string(), "off1r2".to_string()]
+        );
+        // mavlink = false needs an address.
+        let bad = format!("{MIN}\n[[mesh.peers]]\nhost = \"10.0.0.1:14600\"\nmavlink = false\n");
+        assert!(Config::parse(&bad).is_err());
+        // One address cannot be both.
+        let bad = format!("{MIN}\n[mesh]\nallow = [\"off1g\"]\nrelay_allow = [\"off1g\"]\n");
+        assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn a_pure_relay_needs_no_endpoint() {
+        let relay = "[node]\nname = \"r\"\ndata_dir = \"/tmp/r\"\n[mesh]\nlisten = \"0.0.0.0:14600\"\nrelay_allow = [\"off1a\", \"off1b\"]\n";
+        let c = Config::parse(relay).unwrap();
+        assert!(c.endpoints.is_empty());
+        assert!(c.allowed_addresses().is_empty());
+        // A bridge with MAVLink peers still needs one.
+        let bad = relay.replace("relay_allow", "allow");
         assert!(Config::parse(&bad).is_err());
     }
 

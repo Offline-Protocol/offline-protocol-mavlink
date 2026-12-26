@@ -30,6 +30,30 @@ Another program uses the port, or the address is not on this machine.
 **`unknown field` or `unknown MAVLink message name`**
 A typo in the configuration. `op-mavlink check -c <file>` names the key.
 
+**`duplicate key` (TOML)**
+A table such as `[mesh]` appears twice, usually after pasting a block from
+the docs under one that was already there. Merge the two into one.
+
+**`at least one [[endpoint]] is required`**
+Only a relay with no MAVLink peers may run without an endpoint. If this
+bridge is meant to be a relay, list the end bridges in `mesh.relay_allow`
+(or as `[[mesh.peers]]` with `mavlink = false`), not in `mesh.allow`.
+
+## Warnings you can ignore
+
+**`Key package private key no longer in provider storage, pruning stale entry`**
+(warn, from the SDK), usually on the first run after `op-mavlink identity`
+created the identity. The SDK found a key package it had prepared whose
+private half was not saved, deletes it and makes a fresh one. Nothing is
+lost. If `secure session ready` follows, it is harmless.
+
+**`cannot save the session id`**
+The bridge could not write `data_dir/session-<name>`, usually because the
+data directory is read-only or full. The bridge runs. After a restart with
+the clock set back, other bridges take about 5 s (see `reorder_hold_ms`)
+longer than usual to accept its telemetry. Fix the directory permissions or
+free some space.
+
 ## The bridges do not connect
 
 Look for `peer stream up` on both sides.
@@ -77,6 +101,61 @@ Look for `peer stream up` on both sides.
   Make sure the ground station keeps sending heartbeats.
 - **Two vehicles with the same system id.** Routing gets confused. Give
   each vehicle a unique `SYSID_THISMAV` (ArduPilot) or `MAV_SYS_ID` (PX4).
+- **The vehicle disappears for a few seconds after its bridge restarts.**
+  Normal right after a restart while the stream and session come back
+  (about 2 to 5 s). If it takes longer, check the vehicle bridge's log for
+  `cannot save the session id`; the ground bridge's `peer stats` line shows
+  `restarts` going up by one when it noticed the restart.
+- **A TCP ground station cannot connect: `TCP client refused: too many
+  clients`.** A `tcp-server` endpoint holds at most 16 clients. Close idle
+  ones or give the extra tools their own endpoint.
+- **A `udp-server` client stops receiving when many tools are attached.**
+  A UDP server sends to at most 32 addresses; the least recently heard one
+  is dropped when a new one sends. Use a second endpoint.
+- **Frames missing right after the ground bridge restarts, on a
+  `udp-server` endpoint.** A restarted UDP server knows no clients until
+  they send again (MAVProxy and pymavlink send a heartbeat once a second).
+  Commands and status text the SDK held during the restart can arrive in
+  that second and go nowhere. A `udp-client` endpoint toward a ground
+  station that listens (QGroundControl, Mission Planner, `udpin:`) has no
+  such gap.
+
+## Clocks
+
+**`this peer's clock differs from ours`** (warn, with `ahead_ms`). The two
+machines' clocks are at least 2 s apart. The bridge allows for it when it
+stamps message expiry, so commands and acknowledgements still go, but:
+
+- right after a bridge starts, before it has heard from the peer, a few
+  reliable messages can be dropped by a peer whose clock is ahead;
+- with a large difference, a sender keeps resending undeliverable messages
+  for longer;
+- logs on the two machines are hard to line up.
+
+Sync the clocks: see [INTEGRATION.md, "Keeping clocks in sync"](INTEGRATION.md#keeping-clocks-in-sync).
+`clock_ahead_ms` in `peer stats` shows the current estimate (`unknown`
+until the peer has sent something).
+
+**Commands or acknowledgements vanish in one direction only, and the SDK
+logs `message failed reason=Message expired`.** Usually a clock that is far
+off on one side and a peer that has not been heard from yet. Check
+`clock_ahead_ms`; if it is `unknown`, the peer has sent nothing this bridge
+could measure.
+
+## Relays
+
+- **The relay's `stats` line shows `mesh_in` above 0, or the end bridges
+  show `peer stats` for the relay's address.** The relay is configured as a
+  MAVLink peer. On the ends, add `mavlink = false` to the relay's
+  `[[mesh.peers]]` entry; on the relay, move the end addresses from
+  `mesh.allow` to `mesh.relay_allow`. Otherwise the first hop carries every
+  broadcast frame twice and the relay can send commands to the vehicle.
+- **`batch from an address that is not allowed to exchange MAVLink`** on an
+  end bridge, naming the relay: the relay still has the end in `mesh.allow`
+  and sends MAVLink from its own endpoint. Use `relay_allow` there.
+- **Nothing arrives across the relay.** Each end needs the far end as a
+  `[[mesh.peers]]` entry with `address` (and no `host`): without it the
+  bridge has nobody to send to.
 
 ## It works but is slow or choppy
 
@@ -123,13 +202,20 @@ The `stats` line (every `stats_interval_s` seconds and at shutdown):
 | `refused` | Batches from senders that are not allowed |
 | `malformed` | Batches or frames from the mesh that did not parse |
 | `send_failures` | Sends the SDK refused, for example telemetry before the session is ready |
+| `refused` (relay case) | Also counts batches from a relay-only peer, which are never accepted |
 
 The `peer stats` line, per peer: `linked` (a direct stream is up),
-`reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
+`clock_ahead_ms` (how far the peer's clock is ahead of this one, negative
+if behind), `reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
 `expired`, `overtaken` (signed telemetry dropped because a newer frame from the same
 sender went first), `frames_out`, `bytes_out`, and on the receiving side `held`
 (reliable batches that arrived early and waited), `skipped` (gaps given up
-on after `reorder_hold_ms`), `late` (batches delivered after their place
-was skipped) and `stale` (telemetry dropped because newer traffic had
-already been delivered) and `repeated` (batches that arrived a second time
-and were dropped).
+on after `reorder_hold_ms`), `late` (reliable batches delivered out of
+order: after their place was skipped, sent before this bridge started, or
+from the sender's previous run), `stale` (telemetry dropped because newer
+traffic had already been delivered, an earlier reliable batch was missing,
+or it came from the sender's previous run), `repeated` (batches that
+arrived a second time and were dropped) and `restarts` (times the sender
+was seen to restart).
+
+Peer stats lines appear only for MAVLink peers, not for relay-only ones.

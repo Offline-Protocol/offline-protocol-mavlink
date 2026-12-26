@@ -7,7 +7,11 @@ Connects to the ground bridge and proves, against a real autopilot:
 2. Telemetry (ATTITUDE, SYS_STATUS, GLOBAL_POSITION_INT, GPS_RAW_INT) arrives
    after requesting streams with REQUEST_DATA_STREAM.
 3. A 5-item mission uploads (MISSION_COUNT / MISSION_REQUEST_INT /
-   MISSION_ITEM_INT / MISSION_ACK) and reads back identical.
+   MISSION_ITEM_INT / MISSION_ACK) and reads back: 5 items, items 1 to 4
+   identical to what was sent (command, latitude, longitude, altitude).
+   Item 0 is home, which ArduPilot replaces with the vehicle's own home
+   position, so for it only its presence and command (NAV_WAYPOINT) are
+   checked.
 4. COMMAND_LONG MAV_CMD_DO_SET_MODE to GUIDED is acknowledged with
    MAV_RESULT_ACCEPTED and the HEARTBEAT shows GUIDED.
 5. COMMAND_LONG MAV_CMD_COMPONENT_ARM_DISARM is acknowledged and the
@@ -180,6 +184,14 @@ class Check:
                     self.m.mav.mission_count_send(1, 1, len(items), M.MAV_MISSION_TYPE_MISSION)
                 continue
             if msg.get_type() == "MISSION_ACK":
+                if msg.type == M.MAV_MISSION_INVALID_SEQUENCE:
+                    # ArduPilot asks again for an item it has not heard
+                    # about within about 1 s, so on a slow link we answer
+                    # the same request twice and it reports the second copy
+                    # as out of sequence. The upload goes on (ground
+                    # stations ignore this ack too).
+                    self.results["mission_out_of_sequence_acks"] = self.results.get("mission_out_of_sequence_acks", 0) + 1
+                    continue
                 result = msg.type
                 break
             seq, cmd, lat, lon, alt = items[msg.seq]
@@ -213,12 +225,14 @@ class Check:
                 self.fail("no MISSION_ITEM_INT %d on readback" % seq)
         self.m.mav.mission_ack_send(1, 1, M.MAV_MISSION_ACCEPTED, M.MAV_MISSION_TYPE_MISSION)
         # Item 0 is home, which ArduPilot replaces with the vehicle's home.
+        if got[0].command != M.MAV_CMD_NAV_WAYPOINT:
+            self.fail("mission item 0 (home) has command %d on readback" % got[0].command)
         for seq, cmd, lat, lon, alt in items[1:]:
             it = got[seq]
             if it.command != cmd or it.x != lat or it.y != lon or abs(it.z - alt) > 0.01:
                 self.fail("mission item %d differs on readback: %s" % (seq, it))
         down_ms = (time.time() - t) * 1000
-        log("mission read back identical in %.0f ms" % down_ms)
+        log("mission read back in %.0f ms: items 1-4 identical, item 0 is the vehicle's home" % down_ms)
         self.results["mission_upload_ms"] = round(up_ms)
         self.results["mission_readback_ms"] = round(down_ms)
 

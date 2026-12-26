@@ -13,9 +13,11 @@ distribution" is done.
    the same version.
 3. README "What is tested" and "Not yet tested" match what CI runs today.
 4. Tag `vX.Y.Z` on `main` and push the tag. The `release` workflow builds
-   the x86_64, arm64 and armv7 tarballs and Debian packages, installs the
-   amd64 package and starts the service, then creates the GitHub Release
-   with notes from the changelog and a `SHA256SUMS` file.
+   the x86_64, arm64 and armv7 tarballs and Debian packages, checks that
+   this checklist is not in them, installs the amd64 package and starts the
+   service, installs the arm64 and armhf packages in emulated Debian
+   containers, then creates the GitHub Release with notes from the
+   changelog and a `SHA256SUMS` file.
 5. Download one artifact from the release and check its checksum.
 
 ## Before public distribution

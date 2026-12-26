@@ -463,7 +463,7 @@ impl Engine {
                 Event::MessageReceived {
                     sender, content, ..
                 } => {
-                    if content.starts_with(wire::PREFIX) {
+                    if wire::is_ours(&content) {
                         let _ = out.send(Output::Inbound {
                             from: sender,
                             content,
