@@ -292,21 +292,22 @@ Example files: [examples/drone.toml](examples/drone.toml),
   peer runs through other Offline Protocol devices over Bluetooth LE (not
   tested with this bridge), expect a few kilobytes per second at best.
   Lower the budget and the telemetry rates to match the slowest hop.
-- **Latency.** Command to COMMAND_ACK, measured in five CI runs on
-  2026-12-26 (`ci` workflow logs). "Later" is the four commands sent after
-  the first.
+- **Latency.** Command to COMMAND_ACK, from the logs of seven `ci`
+  workflow runs on 2026-12-26. For the pymavlink vehicle, "later" is the
+  four commands sent after the first; the figure is the range of each
+  run's median, then the slowest single command seen.
 
   | Path | Clean link | 64 kbit/s, 50 ms delay, 1% loss |
   |---|---|---|
-  | Two bridges, ArduPilot SITL (mode, arm, takeoff) | 100 to 105 ms | 340 to 820 ms |
-  | Two bridges, pymavlink vehicle, later commands | 50 to 100 ms | 350 to 480 ms |
-  | Two bridges, pymavlink vehicle, first command | 50 to 100 ms; 1.1 to 1.3 s in 2 of 10 runs | 470 to 590 ms; 2.2 s in 1 of 10 runs |
-  | Three bridges, relay in the middle, later commands | 310 to 480 ms | 0.9 to 1.1 s |
-  | Three bridges, relay in the middle, first command | 230 to 440 ms; 1.3 s in 1 of 5 runs | 1.1 to 1.4 s |
+  | Two bridges, ArduPilot SITL (mode, arm, takeoff, land; 28 commands) | 95 to 115 ms | 340 to 730 ms |
+  | Two bridges, pymavlink vehicle, later commands | 100 to 150 ms; slowest 350 ms | 375 to 440 ms (1.4 s in 1 of 10 runs); slowest 3.0 s |
+  | Two bridges, pymavlink vehicle, first command | 50 to 100 ms; 0.7 s in 1 of 14 runs | 470 to 520 ms; 0.8 to 1.5 s in 4 of 14 runs |
+  | Three bridges, relay in the middle, later commands | 310 to 480 ms; slowest 1.5 s | 0.9 to 2.0 s; slowest 2.4 s |
+  | Three bridges, relay in the middle, first command | 210 to 440 ms | 1.1 to 1.5 s |
 
-  A 5-item mission to ArduPilot SITL uploads in about 0.6 s and reads back
-  in about 0.6 s on the clean link; on the constrained one, 2.6 to 3.0 s
-  up and 3.2 to 3.6 s back. Most of the clean-link time is the 50 ms flush
+  A 5-item mission to ArduPilot SITL uploads in 0.57 to 0.61 s and reads
+  back in about 0.6 s on the clean link; on the constrained one, 2.5 to
+  3.0 s up and 2.9 to 3.7 s back. Most of the clean-link time is the 50 ms flush
   interval in each direction. The first reliable message in each direction
   after the bridges connect sometimes takes about a second longer inside
   the SDK; the cause is not known yet (docs/SDK-ASKS.md, item 13). Do not
@@ -414,7 +415,8 @@ on `main`:
   the vehicle port is unreachable from the ground side. A pymavlink vehicle
   and ground station check: HEARTBEAT arrives; ATTITUDE sent at 50 Hz
   arrives rate limited (measured over 6 s after a 3 s settle; the test
-  fails above 3 Hz against the 2 Hz limit; measured 1.8 to 2.2 Hz);
+  fails above 3 Hz against the 2 Hz limit; measured 1.8 to 2.3 Hz in
+  seven runs);
   COMMAND_LONG gets a COMMAND_ACK; a burst of 20 STATUSTEXT arrives
   complete and in order; with MAVLink 2 signing on both sides, every
   signed frame verifies on the other side and none is rejected. The
