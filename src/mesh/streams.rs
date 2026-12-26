@@ -1,0 +1,467 @@
+//! Peer streams over TCP: the SDK's peer-stream framing
+//! (`docs/spec/stream-framing.md` in the SDK) on sockets this bridge owns.
+//!
+//! Every stream starts with each side's identity assertion; the SDK's
+//! `PeerStreamReader` verifies it and yields the peer's proved address.
+//! Nothing is announced to the engine until then, and a stream whose
+//! address is not allowed is closed before the engine hears of it.
+//!
+//! One stream per address: of two streams proving one address, the one
+//! opened by the lower address is kept (the rule every SDK implementation
+//! that dials over a LAN uses), and of two opened by the same side, the
+//! newer. A stream refused or superseded is never reported lost.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use offline_protocol_mls::verify_identity_assertion;
+use offline_protocol_transport::{frame, PeerStreamReader, StreamEvent};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::mesh::engine::Command;
+
+/// How long a new stream has to deliver its preamble.
+const PREAMBLE_DEADLINE: Duration = Duration::from_secs(10);
+/// Inbound streams held at once.
+const MAX_INBOUND: usize = 12;
+/// Streams from one remote IP held at once.
+const MAX_PER_IP: usize = 4;
+/// Outbound bodies buffered per stream.
+const WRITE_QUEUE: usize = 1024;
+
+/// Link changes the bridge hears about.
+#[derive(Debug, Clone)]
+pub enum LinkEvent {
+    /// A stream to `0` is up.
+    Up(String),
+    /// The stream to `0` ended.
+    Down(String),
+}
+
+/// Who may connect.
+#[derive(Debug, Clone)]
+pub struct Admission {
+    /// Allowed addresses; empty with `any` false means nobody.
+    pub allow: HashSet<String>,
+    /// Admit any proved address.
+    pub any: bool,
+}
+
+impl Admission {
+    /// Whether `address` may exchange MAVLink with this bridge.
+    pub fn admits(&self, address: &str) -> bool {
+        self.any || self.allow.contains(address)
+    }
+}
+
+struct Held {
+    conn: u64,
+    dialed: bool,
+    writer: mpsc::Sender<Vec<u8>>,
+    close: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Table {
+    by_address: HashMap<String, Held>,
+    open: HashMap<u64, (IpAddr, bool)>,
+}
+
+/// The stream table and everything shared by the stream tasks.
+#[derive(Clone)]
+pub struct Streams {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    local: String,
+    assertion: Vec<u8>,
+    admission: Admission,
+    max_streams: usize,
+    table: Mutex<Table>,
+    next_conn: AtomicU64,
+    engine: std::sync::mpsc::Sender<Command>,
+    links: mpsc::UnboundedSender<LinkEvent>,
+}
+
+/// What claiming an address decided.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    /// This stream holds the address and the engine must hear of it.
+    Announce,
+    /// This stream replaced an older one for the same address; the engine
+    /// already knows the peer.
+    Superseded,
+    /// Refused.
+    Refused(&'static str),
+}
+
+/// Whether a new stream for `peer` should replace the one held, by the
+/// lower-address rule.
+fn prefer_new(local: &str, peer: &str, held_dialed: bool, new_dialed: bool) -> bool {
+    // The stream "opened by the lower address": dialed by us if we are lower.
+    let we_are_lower = local.as_bytes() < peer.as_bytes();
+    let preferred_dialed = we_are_lower;
+    match (
+        held_dialed == preferred_dialed,
+        new_dialed == preferred_dialed,
+    ) {
+        (true, false) => false,
+        (false, true) => true,
+        // Same side opened both: the newer wins.
+        _ => true,
+    }
+}
+
+impl Streams {
+    /// A table for this bridge.
+    pub fn new(
+        local: String,
+        assertion: Vec<u8>,
+        admission: Admission,
+        max_streams: usize,
+        engine: std::sync::mpsc::Sender<Command>,
+        links: mpsc::UnboundedSender<LinkEvent>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                local,
+                assertion,
+                admission,
+                max_streams,
+                table: Mutex::new(Table::default()),
+                next_conn: AtomicU64::new(1),
+                engine,
+                links,
+            }),
+        }
+    }
+
+    /// Writes `body` on the stream holding `to`. Returns false if none does.
+    pub fn send(&self, to: &str, body: Vec<u8>) -> bool {
+        let writer = {
+            let t = self.inner.table.lock().expect("stream table");
+            t.by_address.get(to).map(|h| h.writer.clone())
+        };
+        match writer {
+            Some(w) => match w.try_send(body) {
+                Ok(()) => true,
+                Err(_) => {
+                    warn!(peer = %to, "stream write queue full; body dropped (the SDK retries reliable messages)");
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// Whether a stream holds `address` now.
+    pub fn holds(&self, address: &str) -> bool {
+        self.inner
+            .table
+            .lock()
+            .expect("stream table")
+            .by_address
+            .contains_key(address)
+    }
+
+    /// Addresses held now.
+    pub fn linked(&self) -> Vec<String> {
+        let t = self.inner.table.lock().expect("stream table");
+        let mut v: Vec<String> = t.by_address.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    fn admit_socket(&self, ip: IpAddr, inbound: bool) -> Option<u64> {
+        let mut t = self.inner.table.lock().expect("stream table");
+        if t.open.len() >= self.inner.max_streams {
+            return None;
+        }
+        if inbound {
+            let inbound_count = t.open.values().filter(|(_, i)| *i).count();
+            let same_ip = t.open.values().filter(|(a, _)| *a == ip).count();
+            if inbound_count >= MAX_INBOUND || same_ip >= MAX_PER_IP {
+                return None;
+            }
+        }
+        let id = self.inner.next_conn.fetch_add(1, Ordering::Relaxed);
+        t.open.insert(id, (ip, inbound));
+        Some(id)
+    }
+
+    fn claim(
+        &self,
+        conn: u64,
+        address: &str,
+        dialed: bool,
+        writer: mpsc::Sender<Vec<u8>>,
+        close: watch::Sender<bool>,
+    ) -> Claim {
+        if address == self.inner.local {
+            return Claim::Refused("the stream proves this bridge's own address");
+        }
+        if !self.inner.admission.admits(address) {
+            return Claim::Refused("the address is not on the allow list");
+        }
+        let mut t = self.inner.table.lock().expect("stream table");
+        let held = Held {
+            conn,
+            dialed,
+            writer,
+            close,
+        };
+        match t.by_address.get(address) {
+            None => {
+                t.by_address.insert(address.to_string(), held);
+                Claim::Announce
+            }
+            Some(old) => {
+                if prefer_new(&self.inner.local, address, old.dialed, dialed) {
+                    let old = t
+                        .by_address
+                        .insert(address.to_string(), held)
+                        .expect("held");
+                    let _ = old.close.send(true);
+                    Claim::Superseded
+                } else {
+                    Claim::Refused("another stream already holds this address")
+                }
+            }
+        }
+    }
+
+    /// Releases a stream. Returns true if it held `address` (report a loss).
+    fn release(&self, conn: u64, address: Option<&str>) -> bool {
+        let mut t = self.inner.table.lock().expect("stream table");
+        t.open.remove(&conn);
+        if let Some(a) = address {
+            if t.by_address.get(a).is_some_and(|h| h.conn == conn) {
+                t.by_address.remove(a);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Runs one stream to its end. `expected` is the address a dial target
+    /// names, if any. Returns the address the stream proved, if it did, even
+    /// when the stream was then refused.
+    pub async fn run_stream(
+        &self,
+        socket: TcpStream,
+        remote: SocketAddr,
+        dialed: bool,
+        expected: Option<String>,
+    ) -> Option<String> {
+        let Some(conn) = self.admit_socket(remote.ip(), !dialed) else {
+            debug!(%remote, "stream refused: limits reached");
+            return None;
+        };
+        tune(&socket);
+        let (mut rd, mut wr) = socket.into_split();
+
+        // Preamble first, in both directions.
+        let preamble = match frame(&self.inner.assertion) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(error = %e, "cannot frame the identity assertion");
+                self.release(conn, None);
+                return None;
+            }
+        };
+        let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
+        let (close_tx, mut close_rx) = watch::channel(false);
+        let writer = tokio::spawn(async move {
+            if wr.write_all(&preamble).await.is_err() {
+                return;
+            }
+            while let Some(body) = wrx.recv().await {
+                let Ok(f) = frame(&body) else { continue };
+                if wr.write_all(&f).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+
+        let verifier =
+            Box::new(|b: &[u8]| verify_identity_assertion(b).ok().map(|a| a.to_string()));
+        let mut reader = PeerStreamReader::new(verifier);
+        if let Some(e) = &expected {
+            reader = reader.expecting(e.clone());
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut announced: Option<String> = None;
+        let mut proved: Option<String> = None;
+        let deadline = tokio::time::sleep(PREAMBLE_DEADLINE);
+        tokio::pin!(deadline);
+
+        'outer: loop {
+            let n = tokio::select! {
+                r = rd.read(&mut buf) => match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                },
+                _ = &mut deadline, if announced.is_none() => {
+                    debug!(%remote, "stream closed: no preamble within the deadline");
+                    break;
+                }
+                _ = close_rx.changed() => {
+                    debug!(%remote, "stream superseded by a newer one");
+                    break;
+                }
+            };
+            for event in reader.feed(&buf[..n]) {
+                match event {
+                    StreamEvent::Announced(address) => {
+                        proved = Some(address.clone());
+                        match self.claim(conn, &address, dialed, wtx.clone(), close_tx.clone()) {
+                            Claim::Announce => {
+                                info!(peer = %address, %remote, dialed, "peer stream up");
+                                let _ = self.inner.engine.send(Command::StreamUp(address.clone()));
+                                let _ = self.inner.links.send(LinkEvent::Up(address.clone()));
+                                announced = Some(address);
+                            }
+                            Claim::Superseded => {
+                                debug!(peer = %address, %remote, "peer stream replaced an older one");
+                                announced = Some(address);
+                            }
+                            Claim::Refused(why) => {
+                                warn!(peer = %address, %remote, "peer stream refused: {why}");
+                                break 'outer;
+                            }
+                        }
+                    }
+                    StreamEvent::Message { from, body } => {
+                        let _ = self.inner.engine.send(Command::StreamBody(from, body));
+                    }
+                    StreamEvent::Closed(reason) => {
+                        debug!(%remote, %reason, "peer stream closed by framing");
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        drop(wtx);
+        writer.abort();
+        if self.release(conn, announced.as_deref()) {
+            let address = announced.clone().expect("announced");
+            info!(peer = %address, %remote, "peer stream down");
+            let _ = self.inner.engine.send(Command::StreamDown(address.clone()));
+            let _ = self.inner.links.send(LinkEvent::Down(address));
+        }
+        proved
+    }
+
+    /// Accepts streams forever.
+    pub async fn listen(self, listener: TcpListener) {
+        loop {
+            match listener.accept().await {
+                Ok((socket, remote)) => {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        me.run_stream(socket, remote, false, None).await;
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+
+    /// Keeps one stream to `host` up, reconnecting with backoff.
+    pub async fn dial(self, host: String, mut expected: Option<String>) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            // Another stream (probably the peer dialling us) already holds the
+            // address: nothing to do until it goes.
+            if let Some(a) = &expected {
+                if self.holds(a) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            }
+            let started = std::time::Instant::now();
+            let connected =
+                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(host.as_str()))
+                    .await;
+            match connected {
+                Ok(Ok(socket)) => {
+                    let remote = socket
+                        .peer_addr()
+                        .unwrap_or_else(|_| ([0, 0, 0, 0], 0).into());
+                    if let Some(proved) = self
+                        .run_stream(socket, remote, true, expected.clone())
+                        .await
+                    {
+                        if expected.is_none() {
+                            // Learn who lives there, so a stream they open to
+                            // us is recognised and we stop dialling meanwhile.
+                            expected = Some(proved);
+                        }
+                    }
+                }
+                Ok(Err(e)) => debug!(%host, error = %e, "dial failed"),
+                Err(_) => debug!(%host, "dial timed out"),
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                backoff = Duration::from_secs(1);
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+}
+
+fn tune(socket: &TcpStream) {
+    let _ = socket.set_nodelay(true);
+    let sock = socket2::SockRef::from(socket);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(5));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_address_rule() {
+        // We are lower: keep the stream we dialled.
+        assert!(!prefer_new("off1a", "off1b", true, false));
+        assert!(prefer_new("off1a", "off1b", false, true));
+        // We are higher: keep the stream they dialled (inbound).
+        assert!(!prefer_new("off1b", "off1a", false, true));
+        assert!(prefer_new("off1b", "off1a", true, false));
+        // Same side twice: the newer wins.
+        assert!(prefer_new("off1a", "off1b", true, true));
+        assert!(prefer_new("off1a", "off1b", false, false));
+    }
+
+    #[test]
+    fn admission() {
+        let a = Admission {
+            allow: ["off1x".to_string()].into_iter().collect(),
+            any: false,
+        };
+        assert!(a.admits("off1x"));
+        assert!(!a.admits("off1y"));
+        let any = Admission {
+            allow: HashSet::new(),
+            any: true,
+        };
+        assert!(any.admits("off1y"));
+    }
+}

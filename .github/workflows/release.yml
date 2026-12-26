@@ -1,0 +1,126 @@
+name: release
+
+# Builds the release binaries and Debian packages. On a v* tag it also
+# creates the GitHub Release in this repository and attaches them. Nothing
+# is published to any public registry.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+      - "Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            short: linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            short: linux-arm64
+          - target: armv7-unknown-linux-gnueabihf
+            deb_arch: armhf
+            short: linux-armv7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Tools
+        run: |
+          cargo install cross --locked --version 0.2.5
+          cargo install cargo-deb --locked --version 3.8.0
+      - name: Build
+        run: cross build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        id: pkg
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          name="op-mavlink-${version}-${{ matrix.short }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/op-mavlink" "dist/$name/"
+          cp README.md LICENSE CHANGELOG.md "dist/$name/"
+          cp -r docs examples "dist/$name/"
+          cp packaging/op-mavlink.service packaging/op-mavlink.toml "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cargo deb --no-build --no-strip --target ${{ matrix.target }} --output "dist/"
+          ls -l dist
+          file "target/${{ matrix.target }}/release/op-mavlink"
+      - name: Install and run the amd64 package
+        if: matrix.deb_arch == 'amd64'
+        run: |
+          set -euo pipefail
+          sudo dpkg -i dist/op-mavlink_*_amd64.deb
+          op-mavlink --version
+          getent passwd op-mavlink
+          sudo test -f /etc/op-mavlink/store-key.env
+          sudo stat -c '%a %U' /etc/op-mavlink/store-key.env | grep -q '^600 root$'
+          systemctl cat op-mavlink >/dev/null
+          set -a; . <(sudo cat /etc/op-mavlink/store-key.env); set +a
+          sudo -E -u op-mavlink op-mavlink check -c /etc/op-mavlink/op-mavlink.toml
+          sudo systemctl start op-mavlink
+          sleep 3
+          systemctl is-active op-mavlink
+          sudo journalctl -u op-mavlink --no-pager | tail -n 20
+          sudo journalctl -u op-mavlink --no-pager | grep -q "engine started"
+          sudo systemctl stop op-mavlink
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.short }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          retention-days: 7
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Notes from CHANGELOG
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[?" v "\\]?" {on=1; next}
+            on && /^## / {exit}
+            on {print}
+          ' CHANGELOG.md > notes.md
+          test -s notes.md
+          cat notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "op-mavlink $GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --verify-tag

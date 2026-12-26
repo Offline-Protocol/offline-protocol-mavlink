@@ -1,0 +1,32 @@
+[Unit]
+Description=op-mavlink: MAVLink over the Offline Protocol mesh
+Documentation=https://github.com/Offline-Protocol/offline-protocol-mavlink
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=op-mavlink
+Group=op-mavlink
+# Serial ports (flight controller UART, USB telemetry radios).
+SupplementaryGroups=dialout
+# OFFLINE_PROTOCOL_STORE_KEY=<64 hex digits>, created by the package.
+EnvironmentFile=/etc/op-mavlink/store-key.env
+ExecStart=/usr/bin/op-mavlink run --config /etc/op-mavlink/op-mavlink.toml
+Restart=always
+RestartSec=2
+StateDirectory=op-mavlink
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

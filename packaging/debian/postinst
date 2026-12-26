@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group op-mavlink >/dev/null; then
+        addgroup --system op-mavlink >/dev/null
+    fi
+    if ! getent passwd op-mavlink >/dev/null; then
+        adduser --system --ingroup op-mavlink --home /var/lib/op-mavlink \
+            --no-create-home --disabled-login op-mavlink >/dev/null
+    fi
+    if getent group dialout >/dev/null; then
+        adduser op-mavlink dialout >/dev/null 2>&1 || true
+    fi
+    mkdir -p /etc/op-mavlink
+    if [ ! -f /etc/op-mavlink/store-key.env ]; then
+        # The key that seals this bridge's identity on disk. Keep a copy
+        # somewhere safe: without it the identity cannot be opened.
+        old_umask=$(umask)
+        umask 077
+        printf 'OFFLINE_PROTOCOL_STORE_KEY=%s\n' "$(/usr/bin/op-mavlink keygen)" > /etc/op-mavlink/store-key.env
+        umask "$old_umask"
+        chmod 0600 /etc/op-mavlink/store-key.env
+    fi
+fi
+
+#DEBHELPER#
+
+exit 0
