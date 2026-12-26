@@ -484,7 +484,9 @@ the installed configuration there (no systemd in the container).
   tested under QEMU only, and the arm packages' systemd service is never
   started.
 - Clock differences other than two minutes, clocks that jump while the
-  bridges run, and the chrony setup in docs/INTEGRATION.md.
+  bridges run, a relay whose clock differs from the ends (the bridge only
+  allows for the far end's clock; a relay's SDK may judge expiry by its
+  own), and the chrony setup in docs/INTEGRATION.md.
 - More than one vehicle bridge per ground bridge, long runs (hours),
   restarts in the middle of a mission upload or parameter download, and a
   restart through a relay.
