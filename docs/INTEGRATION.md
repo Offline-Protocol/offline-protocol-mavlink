@@ -326,8 +326,10 @@ docker run --rm --network host \
 - Every `stats_interval_s` (60 s) there is a `stats` line and one
   `peer stats` line per peer. `frames_out` should rise on both sides;
   `coalesced` rising on the drone side is normal (telemetry being thinned).
-- `refused` above zero means a device outside your allow list is trying to
-  send to you.
+- A `peer stream refused: the address is not on the allow list` warning
+  means a device outside your allow list tried to connect. `refused` above
+  zero in the stats line means batches from such an address reached the
+  bridge through the mesh and were dropped.
 - `OP_MAVLINK_LOG=debug` shows every refused stream with the reason.
 
 See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) when something is off.

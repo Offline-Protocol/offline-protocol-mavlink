@@ -198,8 +198,11 @@ if [ "$MODE" = "sitl" ] && [ -f "$WORK/mavproxy.log" ]; then
   fi
 fi
 
-echo "---- air bridge log (tail)"; tail -n 40 "$WORK/bridge-air.log" || true
-echo "---- ground bridge log (tail)"; tail -n 40 "$WORK/bridge-ground.log" || true
+echo "---- air bridge log (head and tail)"; head -n 15 "$WORK/bridge-air.log" || true; echo "..."; tail -n 20 "$WORK/bridge-air.log" || true
+for f in vehicle listener; do
+  if [ -f "$WORK/$f.log" ]; then echo "---- $f log (tail)"; tail -n 20 "$WORK/$f.log"; fi
+done
+echo "---- ground bridge log (head and tail)"; head -n 15 "$WORK/bridge-ground.log" || true; echo "..."; tail -n 20 "$WORK/bridge-ground.log" || true
 if [ -f "$WORK/sitl.log" ]; then
   echo "---- SITL log (tail)"; tail -n 30 "$WORK/sitl.log" || true
 fi

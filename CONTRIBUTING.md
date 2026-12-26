@@ -49,9 +49,9 @@ PYTHON=.venv/bin/python tests/e2e/run.sh sitl target/debug/op-mavlink ./arducopt
 ## License of contributions
 
 op-mavlink is offered under the AGPL-3.0 and under a commercial license from
-Offline Protocol, Inc. To make that possible, contributors are asked to
-agree that Offline Protocol may distribute their contribution under both.
-You will be asked to confirm this on your first pull request.
+Offline Protocol, Inc., so a contribution has to be available under both.
+The maintainers will tell you how to confirm that on your first pull
+request.
 
 ## Reporting security problems
 

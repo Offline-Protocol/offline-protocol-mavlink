@@ -39,7 +39,7 @@ jobs:
       - run: cargo test --all-targets
       - name: Loopback smoke (two bridges, fake vehicle, signing)
         run: |
-          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink pyserial
           cargo build
           tests/e2e/loopback.sh target/debug/op-mavlink .venv/bin/python
 
@@ -105,7 +105,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq socat iptables iproute2 >/dev/null
-          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink pyserial
       - name: Two bridges in separate network namespaces
         env:
           VARIANT: ${{ matrix.variant }}
@@ -116,6 +116,38 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: e2e-fake-${{ matrix.variant }}-${{ matrix.link }}-logs
+          path: ${{ runner.temp }}/e2e/*.log
+          retention-days: 7
+
+  e2e-relay:
+    name: e2e three bridges, relay in the middle (${{ matrix.link }} link)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        link: [clean, constrained]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-linux-x86_64
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink pyserial
+      - name: Vehicle and ground station two hops apart
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/relay.sh bin/op-mavlink ${{ matrix.link }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-relay-${{ matrix.link }}-logs
           path: ${{ runner.temp }}/e2e/*.log
           retention-days: 7
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{Ctx, LocalEvent, ENDPOINT_QUEUE};
 use crate::frame::Scanner;
@@ -24,7 +24,14 @@ async fn pump(name: &str, id: u32, socket: TcpStream, ctx: &Ctx) {
     loop {
         tokio::select! {
             r = rd.read(&mut buf) => match r {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    debug!(endpoint = %name, "TCP peer closed the connection");
+                    break;
+                }
+                Err(e) => {
+                    warn!(endpoint = %name, error = %e, "TCP read failed");
+                    break;
+                }
                 Ok(n) => {
                     for frame in scanner.push(&buf[..n]) {
                         ctx.emit(LocalEvent::Frame { id, frame }).await;
@@ -32,7 +39,8 @@ async fn pump(name: &str, id: u32, socket: TcpStream, ctx: &Ctx) {
                 }
             },
             Some(bytes) = rx.recv() => {
-                if wr.write_all(&bytes).await.is_err() {
+                if let Err(e) = wr.write_all(&bytes).await {
+                    warn!(endpoint = %name, error = %e, "TCP write failed");
                     break;
                 }
             }

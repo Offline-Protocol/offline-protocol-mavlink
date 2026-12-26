@@ -29,7 +29,14 @@ pub async fn run(name: String, device: String, baud: u32, ctx: Ctx) {
                 loop {
                     tokio::select! {
                         r = rd.read(&mut buf) => match r {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => {
+                                warn!(endpoint = %name, "serial port returned end of file");
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(endpoint = %name, error = %e, "serial read failed");
+                                break;
+                            }
                             Ok(n) => {
                                 for frame in scanner.push(&buf[..n]) {
                                     ctx.emit(LocalEvent::Frame { id, frame }).await;
@@ -37,7 +44,8 @@ pub async fn run(name: String, device: String, baud: u32, ctx: Ctx) {
                             }
                         },
                         Some(bytes) = rx.recv() => {
-                            if wr.write_all(&bytes).await.is_err() {
+                            if let Err(e) = wr.write_all(&bytes).await {
+                                warn!(endpoint = %name, error = %e, "serial write failed");
                                 break;
                             }
                         }
@@ -46,7 +54,9 @@ pub async fn run(name: String, device: String, baud: u32, ctx: Ctx) {
                 ctx.emit(LocalEvent::Closed { id }).await;
                 warn!(endpoint = %name, %device, "serial closed");
             }
-            Err(e) => tracing::debug!(endpoint = %name, %device, error = %e, "serial open failed"),
+            Err(e) => {
+                warn!(endpoint = %name, %device, error = %e, "serial open failed; retrying in 2 s")
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
