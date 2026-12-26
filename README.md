@@ -298,8 +298,9 @@ on `main`:
   ids, truncated v2 payloads), routing (broadcast, targeted, per-component,
   route expiry, never back to the mesh), duplicate and echo suppression,
   latest-value coalescing, per-message rate limits, the byte budget
-  (commands go, telemetry waits), arrival order across classes, reliable
-  queue overflow, restoring send order on the receiving side (early,
+  (commands go, telemetry waits), arrival order across classes, signed
+  telemetry overtaken by a newer frame from the same sender (dropped, or
+  sent ahead for HEARTBEAT), reliable queue overflow, restoring send order on the receiving side (early,
   late, lost and overtaken batches, sender restarts), the batch codec,
   configuration parsing and validation,
   the stream rule of one stream per address, and the allow list. Then a
