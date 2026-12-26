@@ -54,7 +54,7 @@ echo "air=$AIR relay=$RELAY ground=$GROUND"
 # cannot dial each other) and dial the relay.
 cfg air "[mesh]
 listen = \"10.42.1.2:14600\"
-allow = [\"$RELAY\"]
+
 [[mesh.peers]]
 address = \"$GROUND\"
 [[mesh.peers]]
@@ -65,7 +65,7 @@ listen = \"0.0.0.0:14600\"
 allow = [\"$AIR\", \"$GROUND\"]" 14599
 cfg ground "[mesh]
 listen = \"10.42.2.2:14600\"
-allow = [\"$RELAY\"]
+
 [[mesh.peers]]
 address = \"$AIR\"
 [[mesh.peers]]

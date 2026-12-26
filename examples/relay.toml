@@ -1,7 +1,9 @@
 # A bridge with no MAVLink of its own that only holds peer streams, for
 # example a mast or a vehicle in the middle of a convoy. MAVLink between the
 # two other bridges is relayed by the SDK's mesh, not by this bridge.
-# Multi-hop relaying is not yet covered by CI; see README "Not yet tested".
+# The two end bridges each dial this one and list each other as peers by
+# address only (see docs/INTEGRATION.md, Recipe 6). CI tests one relay
+# between two bridges (tests/e2e/relay.sh).
 
 [node]
 name = "relay-1"

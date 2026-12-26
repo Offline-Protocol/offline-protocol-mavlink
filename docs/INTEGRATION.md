@@ -276,9 +276,25 @@ Each drone bridge allows only the ground bridge. Commands addressed to
 system 2 go only to the bridge where system 2 was heard; broadcast traffic
 goes to all. Budgets are per peer, so the ground side's total is the sum.
 
-If vehicles cannot all reach the ground station directly, a vehicle in the
-middle can run a bridge that holds streams to both sides; relaying is the
-SDK's job. This multi-hop case is not covered by CI yet (see the README).
+If vehicles cannot all reach the ground station directly, a vehicle or mast
+in the middle can run a bridge that holds streams to both sides
+([examples/relay.toml](../examples/relay.toml)). Relaying is the SDK's job:
+the middle bridge forwards nothing itself. Set it up like this:
+
+- The relay bridge listens and allows both end addresses.
+- Each end bridge dials the relay (`host` plus `address`) and lists the far
+  end as a peer by `address` only, with no `host`, since it cannot reach it
+  directly. That entry is what tells the bridge to send to the far end.
+- The relay needs no MAVLink endpoint of its own beyond the placeholder in
+  the example, and the end bridges allow it simply by listing it as a peer.
+
+CI runs exactly this chain, with one relay bridge between two network
+namespaces that have no IP path to each other (`tests/e2e/relay.sh`).
+Command round trips are about 250 to 400 ms on a clean link and 1.2 to
+1.6 s on a 64 kbit/s link. Chains with more than one relay are not tested.
+Telemetry toward a peer with no direct stream goes through acknowledged
+delivery with a 3 s expiry (`telemetry_without_direct_link`), so keep the
+rates low on relayed paths.
 
 ## Recipe 7: Running under systemd without the package
 

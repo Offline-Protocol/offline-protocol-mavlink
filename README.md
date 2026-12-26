@@ -167,10 +167,17 @@ Start ArduPilot SITL (or any MAVLink source on TCP 5760), then:
 mavproxy.py --master=udpout:127.0.0.1:14560
 ```
 
-MAVProxy shows the vehicle's heartbeat and mode. `mode guided`, `arm throttle`
-and `wp load` go through both bridges. If you have no SITL, the test script
-`tests/e2e/fake_pair.py` plays a vehicle and a ground station (see
-[docs/INTEGRATION.md](docs/INTEGRATION.md)).
+MAVProxy reports the vehicle online and shows its heartbeat and telemetry.
+Mode changes, arming, takeoff and mission upload and download go through
+both bridges; CI runs these against SITL with a pymavlink script
+(`tests/e2e/sitl_check.py`), which you can also run yourself:
+
+```bash
+python3 tests/e2e/sitl_check.py --gcs udpout:127.0.0.1:14560
+```
+
+If you have no SITL, `tests/e2e/fake_pair.py` plays a vehicle and a ground
+station (see [docs/INTEGRATION.md](docs/INTEGRATION.md)).
 
 For two machines, set `listen = "0.0.0.0:14600"` on one side and use the
 other machine's IP in `[[mesh.peers]] host`.
@@ -216,15 +223,21 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **Bandwidth.** Over an IP link the bridge sends at most
   `traffic.max_bytes_per_sec` per peer (16,000 bytes/s by default, counting
   an estimate of encryption and framing overhead). If the mesh path to a
-  peer includes a Bluetooth LE hop, expect a few kilobytes per second at
-  best; a LoRa path through Reticulum is under 1 KB/s. Lower the budget and
-  the telemetry rates to match the slowest hop.
-- **Latency.** In CI, a COMMAND_LONG round trip through two bridges on a
-  clean link takes about 100 ms, most of it the 50 ms flush interval in each
-  direction. On a 64 kbit/s link with 50 ms delay and 1% loss, round trips
-  stay within a few hundred milliseconds while telemetry is coalesced. Every
-  extra hop adds its own delay. Do not use the bridge for anything that
-  needs a fixed latency bound.
+  peer runs through other Offline Protocol devices over Bluetooth LE (not
+  tested with this bridge), expect a few kilobytes per second at best.
+  Lower the budget and the telemetry rates to match the slowest hop.
+- **Latency.** Measured in CI, command to COMMAND_ACK through two bridges:
+
+  | Path | Clean link | 64 kbit/s, 50 ms delay, 1% loss |
+  |---|---|---|
+  | Two bridges, ArduPilot SITL | about 50 ms | 330 to 980 ms |
+  | Two bridges, pymavlink vehicle | about 100 ms | about 470 ms |
+  | Three bridges, relay in the middle | 250 to 400 ms | 1.2 to 1.6 s |
+
+  A 5-item mission uploads in about 0.45 s on the clean link and 2.6 s on
+  the constrained one. Most of the clean-link time is the 50 ms flush
+  interval in each direction. Do not use the bridge for anything that needs
+  a fixed latency bound.
 - **What not to send.** Manual control (`MANUAL_CONTROL`,
   `RC_CHANNELS_OVERRIDE`, `SET_ATTITUDE_TARGET`), log downloads, image
   transfer (`ENCAPSULATED_DATA`) and RTCM corrections are dropped by default.

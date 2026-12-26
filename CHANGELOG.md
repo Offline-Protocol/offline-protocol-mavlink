@@ -16,6 +16,10 @@ First release.
 - Routing by target system and component, learned from traffic, with
   route expiry; frames from the mesh are never sent back to the mesh.
 - Duplicate and echo suppression within a configurable window.
+- Send order restored on the receiving side (per-peer batch counters, a
+  hold of `reorder_hold_ms` for missing reliable batches, stale and
+  repeated batches dropped), and signed telemetry never sent after a newer
+  frame from the same sender, so MAVLink 2 signing holds across relays.
 - Traffic classes: reliable (commands, acknowledgements, mission, parameter,
   fence, rally, status text) through the SDK's acknowledged delivery with
   expiry; latest value only for telemetry, rate limited per message and
@@ -32,5 +36,6 @@ First release.
   armv7.
 - CI: unit tests on Linux and macOS, unit tests under QEMU for arm64 and
   armv7, end-to-end tests across two network namespaces with a pymavlink
-  vehicle and with ArduPilot Copter SITL, on a clean and a constrained
-  (64 kbit/s, 50 ms, 1% loss) link.
+  vehicle and with ArduPilot Copter SITL, and across three namespaces with a
+  relay bridge in the middle, each on a clean and a constrained (64 kbit/s,
+  50 ms, 1% loss) link.
