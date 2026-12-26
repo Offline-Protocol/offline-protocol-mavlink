@@ -1,0 +1,50 @@
+[package]
+name = "offline-protocol-mavlink"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "AGPL-3.0-only"
+description = "Carry MAVLink between drones and ground stations over the Offline Protocol mesh"
+repository = "https://github.com/Offline-Protocol/offline-protocol-mavlink"
+publish = false
+default-run = "op-mavlink"
+
+[[bin]]
+name = "op-mavlink"
+path = "src/main.rs"
+
+[lib]
+name = "op_mavlink"
+path = "src/lib.rs"
+
+[dependencies]
+# The SDK engine. Default features are off so the telemetry pipe (the SDK's
+# only outbound HTTPS client) is not compiled in: this bridge never reaches
+# the internet. `file-store` gives persistent, sealed identity storage.
+offline-protocol = { version = "=0.36.0", default-features = false, features = ["file-store"] }
+offline-protocol-core = "=0.36.0"
+offline-protocol-mls = "=0.36.0"
+offline-protocol-transport = "=0.36.0"
+# Message definitions (CRC_EXTRA, target ids, names). Frames are forwarded as
+# raw bytes, never re-encoded, so signatures and unknown fields survive.
+mavlink = { version = "0.21", default-features = false, features = ["std", "dialect-ardupilotmega"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
+tokio-serial = { version = "5.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1"
+base64 = "0.22"
+socket2 = { version = "0.5", features = ["all"] }
+getrandom = "0.2"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

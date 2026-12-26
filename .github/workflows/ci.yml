@@ -1,0 +1,179 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # ArduPilot SITL: the prebuilt Copter stable binary and the default
+  # parameters from the same commit.
+  SITL_URL: https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/arducopter
+  SITL_VERSION_URL: https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/git-version.txt
+
+jobs:
+  unit:
+    name: unit tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
+      - name: Loopback smoke (two bridges, fake vehicle, signing)
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+          cargo build
+          tests/e2e/loopback.sh target/debug/op-mavlink .venv/bin/python
+
+  msrv:
+    name: minimum Rust version (1.87)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets
+
+  cross:
+    name: cross build and unit tests (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-linux-gnu, armv7-unknown-linux-gnueabihf]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo install cross --locked --version 0.2.5
+      - name: Unit tests under QEMU
+        run: cross test --target ${{ matrix.target }} --lib
+      - run: cross build --release --target ${{ matrix.target }}
+      - run: file target/${{ matrix.target }}/release/op-mavlink
+
+  build-linux:
+    name: build e2e binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: op-mavlink-linux-x86_64
+          path: target/release/op-mavlink
+          retention-days: 3
+
+  e2e-fake:
+    name: e2e fake vehicle (${{ matrix.variant }}, ${{ matrix.link }} link)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [udp, serial-tcp]
+        link: [clean, constrained]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-linux-x86_64
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq socat iptables iproute2 >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: Two bridges in separate network namespaces
+        env:
+          VARIANT: ${{ matrix.variant }}
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/run.sh fake bin/op-mavlink ${{ matrix.link }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-fake-${{ matrix.variant }}-${{ matrix.link }}-logs
+          path: ${{ runner.temp }}/e2e/*.log
+          retention-days: 7
+
+  e2e-sitl:
+    name: e2e ArduPilot SITL (${{ matrix.link }} link)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        link: [clean, constrained]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-linux-x86_64
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink MAVProxy
+      - name: ArduPilot SITL version
+        id: sitl
+        run: |
+          curl -fsSL "$SITL_VERSION_URL" -o sitl-version.txt
+          head -1 sitl-version.txt
+          echo "commit=$(head -1 sitl-version.txt | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: sitl
+          key: arducopter-${{ steps.sitl.outputs.commit }}
+      - name: Fetch ArduPilot SITL
+        run: |
+          mkdir -p sitl
+          [ -x sitl/arducopter ] || curl -fsSL "$SITL_URL" -o sitl/arducopter
+          chmod +x sitl/arducopter
+          [ -f sitl/copter.parm ] || curl -fsSL \
+            "https://raw.githubusercontent.com/ArduPilot/ardupilot/${{ steps.sitl.outputs.commit }}/Tools/autotest/default_params/copter.parm" \
+            -o sitl/copter.parm
+          file sitl/arducopter
+      - name: Ground station through two bridges to SITL
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          PATH_EXTRA: ${{ github.workspace }}/.venv/bin
+          WORK: ${{ runner.temp }}/e2e
+        run: |
+          export PATH="$PATH_EXTRA:$PATH"
+          tests/e2e/run.sh sitl bin/op-mavlink sitl/arducopter sitl/copter.parm ${{ matrix.link }}
+      - name: Timings
+        if: always()
+        run: cat "${{ runner.temp }}"/e2e/report-*.json || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-sitl-${{ matrix.link }}-logs
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/report-*.json
+          retention-days: 7

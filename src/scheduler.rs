@@ -1,0 +1,450 @@
+//! Per-peer outbound scheduling: priority, latest-value coalescing, rate
+//! limits and a byte budget.
+//!
+//! Each peer has a reliable queue and a latest-value table. On every flush:
+//!
+//! 1. Every queued reliable frame is taken, whatever the budget. It still
+//!    spends the budget, so telemetry gives way to it.
+//! 2. Latest-class frames whose rate interval has passed are taken while
+//!    budget remains, the one waiting longest first. A frame that arrives
+//!    before the previous value of the same key was sent replaces it.
+//! 3. A latest-class value older than `max_age` is discarded unsent.
+//! 4. What was taken leaves in arrival order, one batch per run of frames
+//!    of the same class.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use crate::policy::{LatestKey, Policy};
+use crate::wire::Kind;
+
+/// Estimated bytes the SDK adds to each message (envelope, MLS, framing),
+/// charged against the budget so small batches are not undercounted.
+pub const MESSAGE_OVERHEAD: u64 = 160;
+
+/// Limits for one peer.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Budget in bytes per second.
+    pub bytes_per_sec: u64,
+    /// Largest batch, in frame bytes.
+    pub max_batch_bytes: usize,
+    /// Reliable frames held before the oldest are dropped.
+    pub reliable_cap: usize,
+    /// Oldest latest-class value still worth sending.
+    pub max_age: Duration,
+}
+
+/// One batch ready for the SDK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    /// Reliable or latest.
+    pub kind: Kind,
+    /// Whole frames.
+    pub frames: Vec<Vec<u8>>,
+    /// Whether any frame is a command-family message.
+    pub critical: bool,
+}
+
+/// Counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueueStats {
+    /// Reliable frames queued.
+    pub reliable_in: u64,
+    /// Reliable frames dropped because the queue was full.
+    pub reliable_overflow: u64,
+    /// Latest-class frames offered.
+    pub latest_in: u64,
+    /// Latest-class frames replaced by a newer value before sending.
+    pub coalesced: u64,
+    /// Latest-class frames discarded for age.
+    pub expired: u64,
+    /// Frames handed to the SDK.
+    pub frames_out: u64,
+    /// Bytes of frames handed to the SDK.
+    pub bytes_out: u64,
+}
+
+struct Pending {
+    bytes: Vec<u8>,
+    at: Instant,
+    seq: u64,
+}
+
+/// Outbound state for one peer.
+pub struct PeerQueue {
+    limits: Limits,
+    reliable: VecDeque<(u64, Vec<u8>, bool)>,
+    seq: u64,
+    latest: HashMap<LatestKey, Pending>,
+    last_sent: HashMap<LatestKey, Instant>,
+    tokens: f64,
+    refilled: Instant,
+    /// Counters.
+    pub stats: QueueStats,
+}
+
+impl PeerQueue {
+    /// An empty queue with a full budget.
+    pub fn new(limits: Limits, now: Instant) -> Self {
+        Self {
+            limits,
+            reliable: VecDeque::new(),
+            seq: 0,
+            latest: HashMap::new(),
+            last_sent: HashMap::new(),
+            tokens: limits.bytes_per_sec as f64,
+            refilled: now,
+            stats: QueueStats::default(),
+        }
+    }
+
+    /// Queues a reliable frame.
+    pub fn push_reliable(&mut self, bytes: Vec<u8>, critical: bool) {
+        self.stats.reliable_in += 1;
+        if self.reliable.len() >= self.limits.reliable_cap {
+            self.reliable.pop_front();
+            self.stats.reliable_overflow += 1;
+        }
+        self.seq += 1;
+        self.reliable.push_back((self.seq, bytes, critical));
+    }
+
+    /// Offers a latest-class frame, replacing any unsent value for its key.
+    pub fn push_latest(&mut self, key: LatestKey, bytes: Vec<u8>, now: Instant) {
+        self.stats.latest_in += 1;
+        self.seq += 1;
+        let seq = self.seq;
+        if self
+            .latest
+            .insert(
+                key,
+                Pending {
+                    bytes,
+                    at: now,
+                    seq,
+                },
+            )
+            .is_some()
+        {
+            self.stats.coalesced += 1;
+        }
+    }
+
+    /// Reliable frames waiting.
+    pub fn reliable_len(&self) -> usize {
+        self.reliable.len()
+    }
+
+    /// Latest-class values waiting.
+    pub fn latest_len(&self) -> usize {
+        self.latest.len()
+    }
+
+    /// Current budget in bytes (may be negative after reliable traffic).
+    pub fn tokens(&self) -> f64 {
+        self.tokens
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.refilled).as_secs_f64();
+        self.refilled = now;
+        let cap = self.limits.bytes_per_sec as f64;
+        self.tokens = (self.tokens + dt * cap).min(cap);
+    }
+
+    fn charge(&mut self, frame_bytes: usize, messages: u64) {
+        // base64 grows the frames by a third before the SDK sees them.
+        let cost = (frame_bytes as u64 * 4).div_ceil(3) + messages * MESSAGE_OVERHEAD;
+        let floor = -(self.limits.bytes_per_sec as f64);
+        self.tokens = (self.tokens - cost as f64).max(floor);
+    }
+
+    /// Takes everything due now.
+    ///
+    /// Reliable frames are always taken; latest-class frames are taken while
+    /// budget remains. The frames taken are then sent in the order they
+    /// arrived, cut into batches wherever the class changes, so frames from
+    /// one sender leave in their original order. MAVLink 2 signing needs
+    /// that: a receiver discards a signed frame whose timestamp is not newer
+    /// than the last one it accepted from the same sender.
+    pub fn poll(&mut self, now: Instant, policy: &Policy) -> Vec<Batch> {
+        self.refill(now);
+
+        // (arrival seq, reliable?, critical, bytes)
+        let mut taken: Vec<(u64, bool, bool, Vec<u8>)> = Vec::new();
+        let mut reliable_bytes = 0usize;
+        while let Some((seq, f, c)) = self.reliable.pop_front() {
+            reliable_bytes += f.len() + 2;
+            taken.push((seq, true, c, f));
+        }
+        if reliable_bytes > 0 {
+            let messages = reliable_bytes.div_ceil(self.limits.max_batch_bytes) as u64;
+            self.charge(reliable_bytes, messages);
+        }
+
+        // Age out values nobody will want.
+        let max_age = self.limits.max_age;
+        let before = self.latest.len();
+        self.latest
+            .retain(|_, p| now.saturating_duration_since(p.at) <= max_age);
+        self.stats.expired += (before - self.latest.len()) as u64;
+
+        if self.tokens > 0.0 && !self.latest.is_empty() {
+            // Due keys, the one waiting longest first. `None` (never sent)
+            // sorts before every time.
+            let mut due: Vec<(Option<Instant>, LatestKey)> = self
+                .latest
+                .keys()
+                .filter_map(|k| {
+                    let interval = Duration::from_millis(policy.interval_ms(k.msgid)?);
+                    match self.last_sent.get(k) {
+                        Some(t) if now.saturating_duration_since(*t) < interval => None,
+                        last => Some((last.copied(), k.clone())),
+                    }
+                })
+                .collect();
+            due.sort();
+
+            let mut size = 0usize;
+            let mut budget = self.tokens - MESSAGE_OVERHEAD as f64;
+            for (_, key) in due {
+                let len = self.latest[&key].bytes.len() + 2;
+                let cost = (len as f64) * 4.0 / 3.0;
+                if cost > budget {
+                    if budget <= 0.0 {
+                        break;
+                    }
+                    continue;
+                }
+                let p = self.latest.remove(&key).expect("due key exists");
+                budget -= cost;
+                size += len;
+                taken.push((p.seq, false, false, p.bytes));
+                self.last_sent.insert(key, now);
+            }
+            if size > 0 {
+                let messages = size.div_ceil(self.limits.max_batch_bytes) as u64;
+                self.charge(size, messages);
+            }
+        }
+        // A key's last-sent time only matters for one interval; forget old ones.
+        if self.last_sent.len() > 4096 {
+            self.last_sent
+                .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(60));
+        }
+
+        taken.sort_by_key(|t| t.0);
+        let mut out: Vec<Batch> = Vec::new();
+        let mut size = 0usize;
+        for (_, reliable, critical, bytes) in taken {
+            let kind = if reliable {
+                Kind::Reliable
+            } else {
+                Kind::Latest
+            };
+            let len = bytes.len() + 2;
+            self.stats.frames_out += 1;
+            self.stats.bytes_out += len as u64;
+            match out.last_mut() {
+                Some(b) if b.kind == kind && size + len <= self.limits.max_batch_bytes => {
+                    b.frames.push(bytes);
+                    b.critical |= critical;
+                    size += len;
+                }
+                _ => {
+                    out.push(Batch {
+                        kind,
+                        frames: vec![bytes],
+                        critical,
+                    });
+                    size = len;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(bps: u64) -> Limits {
+        Limits {
+            bytes_per_sec: bps,
+            max_batch_bytes: 2048,
+            reliable_cap: 4,
+            max_age: Duration::from_secs(3),
+        }
+    }
+
+    fn key(msgid: u32) -> LatestKey {
+        LatestKey {
+            sysid: 1,
+            compid: 1,
+            msgid,
+            instance: 0,
+        }
+    }
+
+    fn policy() -> Policy {
+        Policy::new(2.0, 1.0, true)
+    }
+
+    #[test]
+    fn arrival_order_is_kept_across_classes() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        q.push_latest(key(30), vec![30; 40], t0);
+        q.push_reliable(vec![1; 30], true);
+        q.push_reliable(vec![2; 30], false);
+        q.push_latest(key(0), vec![0; 20], t0);
+        let out = q.poll(t0, &policy());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].kind, Kind::Latest);
+        assert_eq!(out[0].frames, vec![vec![30; 40]]);
+        assert_eq!(out[1].kind, Kind::Reliable);
+        assert_eq!(out[1].frames, vec![vec![1; 30], vec![2; 30]]);
+        assert!(out[1].critical);
+        assert_eq!(out[2].kind, Kind::Latest);
+        assert_eq!(out[2].frames, vec![vec![0; 20]]);
+    }
+
+    #[test]
+    fn coalesced_value_takes_its_new_position() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        q.push_latest(key(30), vec![1; 10], t0);
+        q.push_reliable(vec![9; 10], false);
+        q.push_latest(key(30), vec![2; 10], t0); // replaces the first, after the command
+        let out = q.poll(t0, &policy());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].kind, Kind::Reliable);
+        assert_eq!(out[1].frames, vec![vec![2; 10]]);
+    }
+
+    #[test]
+    fn latest_value_only() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        for i in 0..10u8 {
+            q.push_latest(key(30), vec![i; 20], t0);
+        }
+        assert_eq!(q.stats.coalesced, 9);
+        let out = q.poll(t0, &policy());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].frames,
+            vec![vec![9; 20]],
+            "only the newest value is sent"
+        );
+    }
+
+    #[test]
+    fn rate_limit_per_message_id() {
+        let t0 = Instant::now();
+        let p = policy(); // 2 Hz default, 1 Hz heartbeat
+        let mut q = PeerQueue::new(limits(100_000), t0);
+        let mut sent_att = 0;
+        let mut sent_hb = 0;
+        // 50 Hz input of ATTITUDE (30) and HEARTBEAT (0) for 2 seconds.
+        for i in 0..100u64 {
+            let now = t0 + Duration::from_millis(i * 20);
+            q.push_latest(key(30), vec![1; 30], now);
+            q.push_latest(key(0), vec![2; 20], now);
+            for b in q.poll(now, &p) {
+                for f in b.frames {
+                    if f[0] == 1 {
+                        sent_att += 1
+                    } else {
+                        sent_hb += 1
+                    }
+                }
+            }
+        }
+        assert!(
+            (4..=5).contains(&sent_att),
+            "ATTITUDE at 2 Hz over 2 s, got {sent_att}"
+        );
+        assert!(
+            (2..=3).contains(&sent_hb),
+            "HEARTBEAT at 1 Hz over 2 s, got {sent_hb}"
+        );
+    }
+
+    #[test]
+    fn budget_holds_back_telemetry_not_commands() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(1_000), t0);
+        // Flood the budget with reliable traffic.
+        for _ in 0..4 {
+            q.push_reliable(vec![7; 250], false);
+        }
+        q.push_latest(key(30), vec![1; 30], t0);
+        let out = q.poll(t0, &policy());
+        assert_eq!(out.len(), 1, "telemetry waits while the budget is spent");
+        assert_eq!(out[0].kind, Kind::Reliable);
+        assert_eq!(
+            out[0].frames.len(),
+            4,
+            "commands are never held by the budget"
+        );
+        assert!(q.tokens() < 0.0);
+        // A second later the budget has partly recovered but is still
+        // negative: telemetry still waits.
+        let out = q.poll(t0 + Duration::from_millis(500), &policy());
+        assert!(out.is_empty());
+        // After enough time it goes.
+        let out = q.poll(t0 + Duration::from_millis(2_900), &policy());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, Kind::Latest);
+    }
+
+    #[test]
+    fn reliable_overflow_drops_oldest() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        for i in 0..6u8 {
+            q.push_reliable(vec![i; 10], false);
+        }
+        assert_eq!(q.stats.reliable_overflow, 2);
+        let out = q.poll(t0, &policy());
+        assert_eq!(out[0].frames.first(), Some(&vec![2u8; 10]));
+        assert_eq!(out[0].frames.len(), 4);
+    }
+
+    #[test]
+    fn stale_values_expire() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        q.push_latest(key(30), vec![1; 30], t0);
+        let out = q.poll(t0 + Duration::from_secs(4), &policy());
+        assert!(out.is_empty());
+        assert_eq!(q.stats.expired, 1);
+    }
+
+    #[test]
+    fn batches_respect_max_size() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(1_000_000), t0);
+        for _ in 0..4 {
+            q.push_reliable(vec![0; 1000], false);
+        }
+        let out = q.poll(t0, &policy());
+        assert_eq!(out.len(), 2);
+        assert!(out
+            .iter()
+            .all(|b| b.frames.iter().map(|f| f.len() + 2).sum::<usize>() <= 2048));
+    }
+
+    #[test]
+    fn zero_rate_never_sends() {
+        let t0 = Instant::now();
+        let mut p = policy();
+        p.set_rate(30, 0.0);
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        q.push_latest(key(30), vec![1; 30], t0);
+        assert!(q.poll(t0, &p).is_empty());
+    }
+}

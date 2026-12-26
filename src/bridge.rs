@@ -1,0 +1,405 @@
+//! The bridge: local endpoints on one side, mesh peers on the other.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::config::{Config, NoLinkTelemetry};
+use crate::endpoint::{self, LocalEvent};
+use crate::frame::{parse_one, Frame, UnknownPolicy};
+use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
+use crate::mesh::streams::{Admission, LinkEvent, Streams};
+use crate::policy::{Class, LatestKey, Policy};
+use crate::router::{Dedup, Origin, Router, Source};
+use crate::scheduler::{Limits, PeerQueue};
+use crate::wire;
+
+/// How long a learned route stays valid without traffic.
+const ROUTE_TTL: Duration = Duration::from_secs(60);
+
+/// Bridge-wide counters.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counters {
+    /// Frames read from local endpoints.
+    pub local_in: u64,
+    /// Frames received from the mesh.
+    pub mesh_in: u64,
+    /// Duplicate frames from the mesh, dropped.
+    pub duplicates: u64,
+    /// Frames from a local endpoint that were our own mesh deliveries echoed back.
+    pub echoes: u64,
+    /// Frames not sent over the mesh because their class is drop.
+    pub policy_dropped: u64,
+    /// Frames dropped because an endpoint queue was full.
+    pub endpoint_overflow: u64,
+    /// Batches from addresses that are not allowed.
+    pub refused_senders: u64,
+    /// Malformed batches or frames from the mesh.
+    pub malformed: u64,
+    /// Sends the SDK refused or failed.
+    pub send_failures: u64,
+}
+
+struct Peer {
+    queue: PeerQueue,
+    linked: bool,
+}
+
+struct State {
+    policy: Policy,
+    router: Router,
+    dedup: Dedup,
+    endpoints: BTreeMap<u32, (String, mpsc::Sender<Vec<u8>>)>,
+    peers: HashMap<String, Peer>,
+    admission: Admission,
+    limits: Limits,
+    nolink: NoLinkTelemetry,
+    command_ttl_ms: u64,
+    telemetry_ttl_ms: u64,
+    counters: Counters,
+}
+
+impl State {
+    fn peer(&mut self, address: &str, now: Instant) -> &mut Peer {
+        let limits = self.limits;
+        self.peers
+            .entry(address.to_string())
+            .or_insert_with(|| Peer {
+                queue: PeerQueue::new(limits, now),
+                linked: false,
+            })
+    }
+
+    fn write_local(&mut self, ids: &[u32], bytes: &[u8]) {
+        for id in ids {
+            if let Some((name, tx)) = self.endpoints.get(id) {
+                if tx.try_send(bytes.to_vec()).is_err() {
+                    self.counters.endpoint_overflow += 1;
+                    debug!(endpoint = %name, "endpoint queue full; frame dropped");
+                }
+            }
+        }
+    }
+
+    fn on_local(&mut self, id: u32, frame: Frame, now: Instant) {
+        self.counters.local_in += 1;
+        if self.dedup.check(&frame.bytes, now) == Some(Origin::FromMesh) {
+            // Something on the local side echoed a frame we delivered from
+            // the mesh. Sending it back would loop.
+            self.counters.echoes += 1;
+            return;
+        }
+        let source = Source::Endpoint(id);
+        self.router.learn(frame.sysid, frame.compid, &source, now);
+        let target = frame.target();
+        let endpoint_ids: Vec<u32> = self.endpoints.keys().copied().collect();
+        let t = self.router.route(&source, target, &endpoint_ids, now);
+        self.write_local(&t.endpoints, &frame.bytes);
+        if !t.to_mesh {
+            return;
+        }
+        let class = self.policy.class_of(&frame);
+        if class == Class::Drop {
+            self.counters.policy_dropped += 1;
+            return;
+        }
+        let dests: Vec<String> = match t.peers {
+            Some(p) => p,
+            None => self.peers.keys().cloned().collect(),
+        };
+        if dests.is_empty() {
+            return;
+        }
+        self.dedup.remember(&frame.bytes, Origin::SentToMesh, now);
+        let critical = Policy::is_critical(frame.msgid);
+        let interval = self.policy.interval_ms(frame.msgid);
+        let key = LatestKey::of(&frame);
+        let nolink = self.nolink;
+        for d in dests {
+            let peer = self.peer(&d, now);
+            match class {
+                Class::Reliable => peer.queue.push_reliable(frame.bytes.clone(), critical),
+                Class::Latest => {
+                    if interval.is_some() && (peer.linked || nolink == NoLinkTelemetry::Reliable) {
+                        peer.queue
+                            .push_latest(key.clone(), frame.bytes.clone(), now);
+                    }
+                }
+                Class::Drop => {}
+            }
+        }
+    }
+
+    fn on_mesh(&mut self, from: String, content: &str, now: Instant) {
+        if !self.admission.admits(&from) {
+            self.counters.refused_senders += 1;
+            warn!(peer = %from, "batch from an address that is not allowed; dropped");
+            return;
+        }
+        let frames = match wire::decode(content) {
+            Ok((_, frames)) => frames,
+            Err(_) => {
+                self.counters.malformed += 1;
+                return;
+            }
+        };
+        if !self.peers.contains_key(&from) {
+            self.peer(&from, now);
+        }
+        let source = Source::Peer(from);
+        let endpoint_ids: Vec<u32> = self.endpoints.keys().copied().collect();
+        for bytes in frames {
+            let Some(frame) = parse_one(&bytes) else {
+                self.counters.malformed += 1;
+                continue;
+            };
+            self.counters.mesh_in += 1;
+            if self.dedup.check(&frame.bytes, now).is_some() {
+                self.counters.duplicates += 1;
+                continue;
+            }
+            self.dedup.remember(&frame.bytes, Origin::FromMesh, now);
+            self.router.learn(frame.sysid, frame.compid, &source, now);
+            let t = self
+                .router
+                .route(&source, frame.target(), &endpoint_ids, now);
+            self.write_local(&t.endpoints, &frame.bytes);
+        }
+    }
+
+    fn flush(&mut self, now: Instant, engine: &std::sync::mpsc::Sender<Command>) {
+        let fallback = match self.nolink {
+            NoLinkTelemetry::Reliable => Some(self.telemetry_ttl_ms),
+            NoLinkTelemetry::Drop => None,
+        };
+        for (address, peer) in self.peers.iter_mut() {
+            for batch in peer.queue.poll(now, &self.policy) {
+                let mode = match batch.kind {
+                    wire::Kind::Reliable => SendMode::Reliable {
+                        critical: batch.critical,
+                        ttl_ms: self.command_ttl_ms,
+                    },
+                    wire::Kind::Latest => {
+                        if !peer.linked && fallback.is_none() {
+                            continue;
+                        }
+                        SendMode::Telemetry {
+                            fallback_ttl_ms: fallback,
+                        }
+                    }
+                };
+                let content = wire::encode(batch.kind, &batch.frames);
+                let _ = engine.send(Command::Send {
+                    peer: address.clone(),
+                    content,
+                    mode,
+                });
+            }
+        }
+    }
+
+    fn log_stats(&self) {
+        let c = &self.counters;
+        info!(
+            local_in = c.local_in,
+            mesh_in = c.mesh_in,
+            duplicates = c.duplicates,
+            echoes = c.echoes,
+            policy_dropped = c.policy_dropped,
+            endpoint_overflow = c.endpoint_overflow,
+            refused = c.refused_senders,
+            malformed = c.malformed,
+            send_failures = c.send_failures,
+            endpoints = self.endpoints.len(),
+            "stats"
+        );
+        for (address, p) in &self.peers {
+            let s = p.queue.stats;
+            info!(
+                peer = %address,
+                linked = p.linked,
+                reliable_queued = p.queue.reliable_len(),
+                reliable_overflow = s.reliable_overflow,
+                latest_waiting = p.queue.latest_len(),
+                coalesced = s.coalesced,
+                expired = s.expired,
+                frames_out = s.frames_out,
+                bytes_out = s.bytes_out,
+                "peer stats"
+            );
+        }
+    }
+}
+
+/// Engine settings from a configuration.
+pub fn engine_settings(config: &Config) -> Result<EngineSettings> {
+    Ok(EngineSettings {
+        app_label: config.node.app_label.clone(),
+        profile: config.node.name.clone(),
+        data_dir: config.node.data_dir.clone(),
+        store_key: config.store_key()?,
+    })
+}
+
+/// Runs the bridge until SIGINT or SIGTERM.
+pub async fn run(config: Config) -> Result<()> {
+    let settings = engine_settings(&config)?;
+    let policy = config.policy()?;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let engine = engine::spawn(settings, out_tx)?;
+    info!(address = %engine.address, "this bridge's address");
+
+    let allowed: HashSet<String> = config.allowed_addresses().into_iter().collect();
+    let admission = Admission {
+        allow: allowed.clone(),
+        any: config.mesh.allow_any_peer,
+    };
+    if admission.any {
+        warn!("mesh.allow_any_peer is on: any device that reaches this bridge can exchange MAVLink with it");
+    } else if allowed.is_empty() {
+        warn!("no peers are allowed (mesh.allow and mesh.peers[].address are empty): nothing will cross the mesh");
+    }
+
+    let (link_tx, mut link_rx) = mpsc::unbounded_channel();
+    let streams = Streams::new(
+        engine.address.clone(),
+        engine.assertion.clone(),
+        admission.clone(),
+        config.mesh.max_streams,
+        engine.commands.clone(),
+        link_tx,
+    );
+    if let Some(listen) = config.mesh.listen {
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("binding mesh.listen {listen}"))?;
+        info!(%listen, "accepting peer streams");
+        tokio::spawn(streams.clone().listen(listener));
+    }
+    for p in &config.mesh.peers {
+        if let Some(host) = &p.host {
+            tokio::spawn(streams.clone().dial(host.clone(), p.address.clone()));
+        }
+    }
+
+    let (local_tx, mut local_rx) = mpsc::channel(4096);
+    let unknown = if config.traffic.forward_unknown {
+        UnknownPolicy::Forward
+    } else {
+        UnknownPolicy::Drop
+    };
+    let ctx = endpoint::Ctx::new(local_tx, unknown);
+    for (i, e) in config.endpoints.iter().enumerate() {
+        endpoint::spawn(e.clone(), i, ctx.clone());
+    }
+
+    let t = &config.traffic;
+    let now = Instant::now();
+    let mut state = State {
+        policy,
+        router: Router::new(ROUTE_TTL, t.local_forwarding),
+        dedup: Dedup::new(Duration::from_millis(t.dedup_window_ms)),
+        endpoints: BTreeMap::new(),
+        peers: HashMap::new(),
+        admission,
+        limits: Limits {
+            bytes_per_sec: t.max_bytes_per_sec,
+            max_batch_bytes: t.max_batch_bytes,
+            reliable_cap: t.reliable_queue_frames,
+            max_age: Duration::from_millis(t.telemetry_max_age_ms),
+        },
+        nolink: t.telemetry_without_direct_link,
+        command_ttl_ms: t.command_ttl_ms,
+        telemetry_ttl_ms: t.telemetry_ttl_ms,
+        counters: Counters::default(),
+    };
+    for a in &allowed {
+        state.peer(a, now);
+    }
+
+    let mut flush = tokio::time::interval(Duration::from_millis(t.flush_interval_ms));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stats_every = t.stats_interval_s;
+    let mut stats = tokio::time::interval(Duration::from_secs(stats_every.max(1)));
+    stats.tick().await;
+    let mut failures_logged = Instant::now() - Duration::from_secs(60);
+
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            Some(ev) = local_rx.recv() => {
+                let now = Instant::now();
+                match ev {
+                    LocalEvent::Open { id, name, tx } => {
+                        state.endpoints.insert(id, (name, tx));
+                    }
+                    LocalEvent::Frame { id, frame } => state.on_local(id, frame, now),
+                    LocalEvent::Closed { id } => {
+                        state.endpoints.remove(&id);
+                        state.router.forget_endpoint(id);
+                    }
+                }
+            }
+            Some(out) = out_rx.recv() => {
+                let now = Instant::now();
+                match out {
+                    Output::Inbound { from, content } => state.on_mesh(from, &content, now),
+                    Output::Wire { to, body } => {
+                        if !streams.send(&to, body) {
+                            debug!(peer = %to, "no stream holds this address; body dropped");
+                        }
+                    }
+                    Output::SessionReady(p) => {
+                        debug!(peer = %p, "session ready");
+                    }
+                    Output::SendFailed { peer, reason } => {
+                        state.counters.send_failures += 1;
+                        if failures_logged.elapsed() > Duration::from_secs(10) {
+                            failures_logged = Instant::now();
+                            debug!(%peer, %reason, "send failed");
+                        }
+                    }
+                }
+            }
+            Some(link) = link_rx.recv() => {
+                let now = Instant::now();
+                match link {
+                    LinkEvent::Up(p) => state.peer(&p, now).linked = true,
+                    LinkEvent::Down(p) => state.peer(&p, now).linked = false,
+                }
+            }
+            _ = flush.tick() => state.flush(Instant::now(), &engine.commands),
+            _ = stats.tick(), if stats_every > 0 => state.log_stats(),
+            _ = &mut shutdown => {
+                info!("shutting down");
+                break;
+            }
+        }
+    }
+    state.log_stats();
+    tokio::task::spawn_blocking(move || engine.shutdown())
+        .await
+        .ok();
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

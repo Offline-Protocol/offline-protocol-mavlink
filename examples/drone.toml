@@ -1,0 +1,40 @@
+# Companion computer on the vehicle (Raspberry Pi, Jetson).
+# The flight controller is on a UART; MAVProxy or mavlink-router can share
+# it, or the bridge can own the port directly as below.
+
+[node]
+name = "drone-1"
+data_dir = "/var/lib/op-mavlink"
+# The store key comes from this environment variable (systemd: EnvironmentFile).
+store_key_env = "OFFLINE_PROTOCOL_STORE_KEY"
+
+[mesh]
+listen = "0.0.0.0:14600"
+# The ground bridge. Get its address with `op-mavlink identity` on that machine.
+[[mesh.peers]]
+host = "10.42.0.1:14600"
+address = "off1REPLACE_WITH_GROUND_ADDRESS"
+
+[[endpoint]]
+name = "flight-controller"
+type = "serial"
+device = "/dev/ttyAMA0"
+baud = 921600
+
+# Optional: let tools on the companion computer (a mission script, a camera
+# service) talk to the flight controller through the bridge.
+[[endpoint]]
+name = "local-tools"
+type = "udp-server"
+listen = "127.0.0.1:14551"
+
+[traffic]
+max_bytes_per_sec = 16000
+
+[traffic.rates]
+GLOBAL_POSITION_INT = 4
+ATTITUDE = 4
+VFR_HUD = 2
+SYS_STATUS = 1
+BATTERY_STATUS = 1
+GPS_RAW_INT = 1

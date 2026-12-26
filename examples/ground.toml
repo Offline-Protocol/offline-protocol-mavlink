@@ -1,0 +1,23 @@
+# Ground station laptop. QGroundControl and Mission Planner listen on UDP
+# 14550 by default, so the bridge sends there. MAVProxy or a pymavlink
+# script can connect to the UDP server endpoint instead.
+
+[node]
+name = "ground-1"
+data_dir = "/var/lib/op-mavlink"
+
+[mesh]
+listen = "0.0.0.0:14600"
+[[mesh.peers]]
+host = "10.42.0.2:14600"
+address = "off1REPLACE_WITH_DRONE_ADDRESS"
+
+[[endpoint]]
+name = "qgroundcontrol"
+type = "udp-client"
+remote = "127.0.0.1:14550"
+
+[[endpoint]]
+name = "scripts"
+type = "udp-server"
+listen = "127.0.0.1:14560"

@@ -1,0 +1,16 @@
+//! op-mavlink: carry MAVLink between vehicles and ground stations over the
+//! Offline Protocol mesh.
+//!
+//! See README.md and docs/ARCHITECTURE.md.
+
+#![forbid(unsafe_code)]
+
+pub mod bridge;
+pub mod config;
+pub mod endpoint;
+pub mod frame;
+pub mod mesh;
+pub mod policy;
+pub mod router;
+pub mod scheduler;
+pub mod wire;

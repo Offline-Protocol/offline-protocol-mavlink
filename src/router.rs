@@ -1,0 +1,393 @@
+//! Routing by system and component id, and loop prevention.
+//!
+//! The bridge learns where each system lives from the frames it sees: a
+//! system that sends from a local endpoint lives there, a system whose
+//! frames arrive from a mesh peer lives behind that peer. A frame with a
+//! target system goes only toward where that system lives; a broadcast
+//! frame (target 0, or a message without target fields) goes everywhere
+//! except back where it came from. Frames that arrived from the mesh are
+//! never sent to the mesh again: relaying across hops is the SDK's job.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+/// Where a frame came from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// A local endpoint, by id.
+    Endpoint(u32),
+    /// A mesh peer, by address.
+    Peer(String),
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
+    at: Instant,
+}
+
+/// Routing tables.
+#[derive(Debug)]
+pub struct Router {
+    route_ttl: Duration,
+    local_forwarding: bool,
+    /// (sysid, compid) -> endpoint -> last seen
+    local: HashMap<u8, HashMap<u32, (Seen, Vec<u8>)>>,
+    /// sysid -> peer -> last seen
+    remote: HashMap<u8, HashMap<String, Seen>>,
+}
+
+/// Where a frame goes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Targets {
+    /// Local endpoint ids.
+    pub endpoints: Vec<u32>,
+    /// Mesh peers; `None` means every peer.
+    pub peers: Option<Vec<String>>,
+    /// Whether the frame goes to the mesh at all.
+    pub to_mesh: bool,
+}
+
+impl Router {
+    /// Empty tables.
+    pub fn new(route_ttl: Duration, local_forwarding: bool) -> Self {
+        Self {
+            route_ttl,
+            local_forwarding,
+            local: HashMap::new(),
+            remote: HashMap::new(),
+        }
+    }
+
+    /// Records that `sysid`/`compid` sent a frame from `source`.
+    pub fn learn(&mut self, sysid: u8, compid: u8, source: &Source, now: Instant) {
+        match source {
+            Source::Endpoint(id) => {
+                let e = self
+                    .local
+                    .entry(sysid)
+                    .or_default()
+                    .entry(*id)
+                    .or_insert_with(|| (Seen { at: now }, Vec::new()));
+                e.0.at = now;
+                if !e.1.contains(&compid) {
+                    e.1.push(compid);
+                }
+            }
+            Source::Peer(p) => {
+                self.remote
+                    .entry(sysid)
+                    .or_default()
+                    .insert(p.clone(), Seen { at: now });
+            }
+        }
+    }
+
+    /// Forgets an endpoint (a TCP client left).
+    pub fn forget_endpoint(&mut self, id: u32) {
+        for m in self.local.values_mut() {
+            m.remove(&id);
+        }
+    }
+
+    fn fresh(&self, seen: &Seen, now: Instant) -> bool {
+        now.saturating_duration_since(seen.at) <= self.route_ttl
+    }
+
+    /// Local endpoints where `sysid` lives (and, if known, `compid`).
+    fn local_homes(&self, sysid: u8, compid: u8, now: Instant) -> Vec<u32> {
+        let Some(m) = self.local.get(&sysid) else {
+            return Vec::new();
+        };
+        let fresh: Vec<(&u32, &(Seen, Vec<u8>))> =
+            m.iter().filter(|(_, (s, _))| self.fresh(s, now)).collect();
+        if compid != 0 {
+            let exact: Vec<u32> = fresh
+                .iter()
+                .filter(|(_, (_, comps))| comps.contains(&compid))
+                .map(|(id, _)| **id)
+                .collect();
+            if !exact.is_empty() {
+                return exact;
+            }
+        }
+        let mut v: Vec<u32> = fresh.iter().map(|(id, _)| **id).collect();
+        v.sort();
+        v
+    }
+
+    fn remote_homes(&self, sysid: u8, now: Instant) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .remote
+            .get(&sysid)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, s)| self.fresh(s, now))
+                    .map(|(p, _)| p.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Where a frame from `source`, addressed to `target`, goes.
+    /// `all_endpoints` is every local endpoint currently open.
+    pub fn route(
+        &self,
+        source: &Source,
+        target: (u8, u8),
+        all_endpoints: &[u32],
+        now: Instant,
+    ) -> Targets {
+        let (tsys, tcomp) = target;
+        let from_endpoint = match source {
+            Source::Endpoint(id) => Some(*id),
+            Source::Peer(_) => None,
+        };
+        let others: Vec<u32> = all_endpoints
+            .iter()
+            .copied()
+            .filter(|e| Some(*e) != from_endpoint)
+            .collect();
+
+        let local_allowed = from_endpoint.is_none() || self.local_forwarding;
+
+        if tsys == 0 {
+            return Targets {
+                endpoints: if local_allowed { others } else { Vec::new() },
+                peers: None,
+                to_mesh: from_endpoint.is_some(),
+            };
+        }
+
+        let local = self.local_homes(tsys, tcomp, now);
+        if !local.is_empty() {
+            // The target lives on this side. It never crosses the mesh.
+            return Targets {
+                endpoints: if local_allowed {
+                    local
+                        .into_iter()
+                        .filter(|e| Some(*e) != from_endpoint)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                peers: None,
+                to_mesh: false,
+            };
+        }
+        let remote = self.remote_homes(tsys, now);
+        match from_endpoint {
+            Some(_) => Targets {
+                // Unknown target: offer it locally too, as mavlink-router does
+                // for systems it has not heard from yet.
+                endpoints: if remote.is_empty() && local_allowed {
+                    others
+                } else {
+                    Vec::new()
+                },
+                peers: if remote.is_empty() {
+                    None
+                } else {
+                    Some(remote)
+                },
+                to_mesh: true,
+            },
+            None => Targets {
+                // From the mesh, for a system we have not seen locally yet.
+                endpoints: others,
+                peers: None,
+                to_mesh: false,
+            },
+        }
+    }
+}
+
+/// Remembers recently seen frames to drop duplicates and echoes.
+#[derive(Debug)]
+pub struct Dedup {
+    window: Duration,
+    order: VecDeque<(Instant, u64)>,
+    seen: HashMap<u64, Origin>,
+}
+
+/// How a remembered frame was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// This bridge sent it to the mesh.
+    SentToMesh,
+    /// It arrived from the mesh.
+    FromMesh,
+}
+
+impl Dedup {
+    /// An empty memory with the given window.
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            order: VecDeque::new(),
+            seen: HashMap::new(),
+        }
+    }
+
+    fn hash(bytes: &[u8]) -> u64 {
+        let mut h = DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((at, h)) = self.order.front().copied() {
+            if now.saturating_duration_since(at) <= self.window {
+                break;
+            }
+            self.order.pop_front();
+            // Only remove if no newer insertion of the same hash is pending.
+            if !self.order.iter().any(|(_, x)| *x == h) {
+                self.seen.remove(&h);
+            }
+        }
+        // Hard cap on memory.
+        while self.order.len() > 65_536 {
+            if let Some((_, h)) = self.order.pop_front() {
+                self.seen.remove(&h);
+            }
+        }
+    }
+
+    /// Whether `bytes` was seen within the window, and how.
+    pub fn check(&mut self, bytes: &[u8], now: Instant) -> Option<Origin> {
+        self.expire(now);
+        self.seen.get(&Self::hash(bytes)).copied()
+    }
+
+    /// Remembers `bytes`.
+    pub fn remember(&mut self, bytes: &[u8], origin: Origin, now: Instant) {
+        self.expire(now);
+        let h = Self::hash(bytes);
+        self.seen.insert(h, origin);
+        self.order.push_back((now, h));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(id: u32) -> Source {
+        Source::Endpoint(id)
+    }
+    fn peer(p: &str) -> Source {
+        Source::Peer(p.to_string())
+    }
+
+    #[test]
+    fn broadcast_goes_everywhere_but_back() {
+        let r = Router::new(Duration::from_secs(60), true);
+        let now = Instant::now();
+        let t = r.route(&ep(1), (0, 0), &[1, 2, 3], now);
+        assert_eq!(t.endpoints, vec![2, 3]);
+        assert!(t.to_mesh);
+        assert_eq!(t.peers, None);
+    }
+
+    #[test]
+    fn from_mesh_never_back_to_mesh() {
+        let r = Router::new(Duration::from_secs(60), true);
+        let t = r.route(&peer("off1a"), (0, 0), &[1, 2], Instant::now());
+        assert_eq!(t.endpoints, vec![1, 2]);
+        assert!(!t.to_mesh);
+    }
+
+    #[test]
+    fn targeted_to_local_system_stays_local() {
+        let mut r = Router::new(Duration::from_secs(60), true);
+        let now = Instant::now();
+        r.learn(1, 1, &ep(5), now); // flight controller on endpoint 5
+                                    // GCS on endpoint 6 commands system 1.
+        let t = r.route(&ep(6), (1, 1), &[5, 6, 7], now);
+        assert_eq!(t.endpoints, vec![5]);
+        assert!(!t.to_mesh);
+        // The same command from the mesh goes only to endpoint 5.
+        let t = r.route(&peer("off1g"), (1, 1), &[5, 6, 7], now);
+        assert_eq!(t.endpoints, vec![5]);
+        assert!(!t.to_mesh);
+    }
+
+    #[test]
+    fn targeted_to_remote_system_goes_to_its_peer_only() {
+        let mut r = Router::new(Duration::from_secs(60), true);
+        let now = Instant::now();
+        r.learn(2, 1, &peer("off1b"), now);
+        r.learn(3, 1, &peer("off1c"), now);
+        let t = r.route(&ep(1), (2, 1), &[1, 9], now);
+        assert_eq!(t.peers, Some(vec!["off1b".to_string()]));
+        assert!(t.endpoints.is_empty());
+        assert!(t.to_mesh);
+    }
+
+    #[test]
+    fn unknown_target_goes_to_all_peers() {
+        let r = Router::new(Duration::from_secs(60), true);
+        let t = r.route(&ep(1), (42, 0), &[1, 2], Instant::now());
+        assert!(t.to_mesh);
+        assert_eq!(t.peers, None);
+        assert_eq!(t.endpoints, vec![2]);
+    }
+
+    #[test]
+    fn routes_expire() {
+        let mut r = Router::new(Duration::from_secs(1), true);
+        let t0 = Instant::now();
+        r.learn(2, 1, &peer("off1b"), t0);
+        let later = t0 + Duration::from_secs(5);
+        let t = r.route(&ep(1), (2, 1), &[1], later);
+        assert_eq!(t.peers, None, "stale route falls back to all peers");
+    }
+
+    #[test]
+    fn component_routing() {
+        let mut r = Router::new(Duration::from_secs(60), true);
+        let now = Instant::now();
+        r.learn(1, 1, &ep(5), now); // autopilot
+        r.learn(1, 100, &ep(6), now); // camera on another link
+        let t = r.route(&peer("off1g"), (1, 100), &[5, 6], now);
+        assert_eq!(t.endpoints, vec![6]);
+        let t = r.route(&peer("off1g"), (1, 0), &[5, 6], now);
+        assert_eq!(t.endpoints, vec![5, 6]);
+    }
+
+    #[test]
+    fn local_forwarding_off() {
+        let r = Router::new(Duration::from_secs(60), false);
+        let t = r.route(&ep(1), (0, 0), &[1, 2], Instant::now());
+        assert!(t.endpoints.is_empty());
+        assert!(t.to_mesh);
+    }
+
+    #[test]
+    fn forget_endpoint() {
+        let mut r = Router::new(Duration::from_secs(60), true);
+        let now = Instant::now();
+        r.learn(1, 1, &ep(5), now);
+        r.forget_endpoint(5);
+        let t = r.route(&ep(6), (1, 1), &[6], now);
+        assert!(t.to_mesh);
+    }
+
+    #[test]
+    fn dedup_window() {
+        let mut d = Dedup::new(Duration::from_millis(1000));
+        let t0 = Instant::now();
+        assert_eq!(d.check(b"abc", t0), None);
+        d.remember(b"abc", Origin::SentToMesh, t0);
+        assert_eq!(
+            d.check(b"abc", t0 + Duration::from_millis(500)),
+            Some(Origin::SentToMesh)
+        );
+        assert_eq!(d.check(b"abd", t0), None);
+        assert_eq!(d.check(b"abc", t0 + Duration::from_millis(1500)), None);
+    }
+}
