@@ -30,7 +30,8 @@ echo "work dir: $WORK"
 
 # Run as this user inside a namespace. PATH is passed explicitly because
 # sudo resets the environment.
-in_ns() { local ns="$1"; shift; sudo ip netns exec "$ns" sudo -u "$ME" env "PATH=$PATH" "$@"; }
+LOGF="${OP_MAVLINK_LOG:-info,op_mavlink=debug,offline_protocol=warn,openmls=warn}"
+in_ns() { local ns="$1"; shift; sudo ip netns exec "$ns" sudo -u "$ME" env "PATH=$PATH" "OP_MAVLINK_LOG=$LOGF" "$@"; }
 
 cleanup() {
   set +e
@@ -79,7 +80,7 @@ if [ "$MODE" = "sitl" ]; then
   AIR_EP='[[endpoint]]
 name = "ardupilot"
 type = "tcp-client"
-remote = "127.0.0.1:5760"'
+remote = "127.0.0.1:${SITL_PORT:-5760}"'
 elif [ "${VARIANT:-udp}" = "serial-tcp" ]; then
   AIR_EP="[[endpoint]]
 name = \"vehicle-uart\"
@@ -130,7 +131,7 @@ start() { # ns name cmd...
 
 if [ "$MODE" = "sitl" ]; then
   mkdir -p "$WORK/sitl"
-  (cd "$WORK/sitl" && start air sitl "$SITL" --model + --speedup 1 --defaults "$PARM" -I0 \
+  (cd "$WORK/sitl" && start air sitl "$SITL" --model + --speedup 1 --defaults "$PARM" -I0 --serial0 tcp:0 \
       --home -35.363261,149.165230,584,353)
 fi
 if [ "$MODE" = "fake" ] && [ "${VARIANT:-udp}" = "serial-tcp" ]; then
@@ -147,7 +148,7 @@ sleep 3
 if sudo ip netns exec ground timeout 3 bash -c 'echo > /dev/tcp/10.42.0.2/5760' 2>/dev/null; then
   echo "FAIL: the SITL port is reachable from the ground namespace"; exit 1
 fi
-echo "isolation: SITL TCP 5760 is not reachable from ground; only TCP 14600 crosses"
+echo "isolation: TCP 5760 (SITL's MAVLink port) is not reachable from ground; only TCP 14600 crosses"
 
 rc=0
 if [ "$MODE" = "sitl" ]; then

@@ -84,14 +84,27 @@ pub async fn server(name: String, listen: SocketAddr, ctx: Ctx) {
 /// Connects to `remote`, reconnecting every 2 s while it is down.
 pub async fn client(name: String, remote: String, ctx: Ctx) {
     let id = ctx.id();
+    let mut failures = 0u32;
     loop {
-        match TcpStream::connect(remote.as_str()).await {
-            Ok(socket) => {
+        let attempt =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(remote.as_str())).await;
+        match attempt {
+            Ok(Ok(socket)) => {
+                failures = 0;
                 info!(endpoint = %name, %remote, "TCP connected");
                 pump(&name, id, socket, &ctx).await;
-                warn!(endpoint = %name, %remote, "TCP connection lost");
+                warn!(endpoint = %name, %remote, "TCP connection lost; reconnecting");
             }
-            Err(e) => tracing::debug!(endpoint = %name, %remote, error = %e, "TCP connect failed"),
+            Ok(Err(e)) => {
+                failures += 1;
+                if failures == 1 || failures.is_multiple_of(15) {
+                    warn!(endpoint = %name, %remote, error = %e, attempts = failures, "TCP connect failed; retrying every 2 s");
+                }
+            }
+            Err(_) => {
+                failures += 1;
+                warn!(endpoint = %name, %remote, "TCP connect timed out; retrying");
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }

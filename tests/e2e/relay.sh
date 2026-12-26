@@ -13,7 +13,8 @@ PY="${PYTHON:-python3}"
 ME="$(id -un)"
 mkdir -p "$WORK"
 ( umask 077; "$BIN" keygen > "$WORK/store.key" )
-in_ns() { local ns="$1"; shift; sudo ip netns exec "$ns" sudo -u "$ME" env "PATH=$PATH" "$@"; }
+LOGF="${OP_MAVLINK_LOG:-info,op_mavlink=debug,offline_protocol=warn,openmls=warn}"
+in_ns() { local ns="$1"; shift; sudo ip netns exec "$ns" sudo -u "$ME" env "PATH=$PATH" "OP_MAVLINK_LOG=$LOGF" "$@"; }
 cleanup() {
   set +e
   for p in $(cat "$WORK"/*.pid 2>/dev/null); do sudo kill "$p" 2>/dev/null; done
@@ -82,7 +83,22 @@ fi
 echo "isolation: air and ground have no IP path to each other"
 
 rc=0
-start air vehicle "$PY" "$HERE/fake_pair.py" --role vehicle --vehicle udpout:127.0.0.1:14551 --stats "$WORK/vehicle-stats.json"
-in_ns ground "$PY" "$HERE/fake_pair.py" --role gcs --gcs udpout:127.0.0.1:14561 --timeout 180 || rc=$?
+start air vehicle "$PY" "$HERE/fake_pair.py" --role vehicle --vehicle udpout:127.0.0.1:14551 --signing --stats "$WORK/vehicle-stats.json"
+in_ns ground "$PY" "$HERE/fake_pair.py" --role gcs --gcs udpout:127.0.0.1:14561 --timeout 180 --signing || rc=$?
+sudo pkill -TERM -f "fake_pair.py --role vehicle" || true
+for _ in $(seq 1 20); do [ -f "$WORK/vehicle-stats.json" ] && break; sleep 0.5; done
+if [ -f "$WORK/vehicle-stats.json" ]; then
+  cat "$WORK/vehicle-stats.json"; echo
+  "$PY" - "$WORK/vehicle-stats.json" <<'PYCHK' || rc=1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s.get("commands", 0) >= 1, "vehicle saw no command"
+assert s.get("vehicle_badsig", 1) == 0, "vehicle rejected signed frames: %s" % s
+assert s.get("vehicle_goodsig", 0) > 0, "vehicle verified no signed frames"
+print("vehicle side: signed frames from the ground verified across the relay, none rejected")
+PYCHK
+else
+  echo "FAIL: no vehicle stats"; rc=1
+fi
 for f in air relay ground; do echo "---- $f bridge log (tail)"; tail -n 25 "$WORK/bridge-$f.log"; done
 exit $rc
