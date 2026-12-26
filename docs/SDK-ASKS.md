@@ -175,3 +175,22 @@ that file is lost (`src/reorder.rs`).
 **Ask.** A sender run id (or a persisted, monotonic per-sender counter) on
 received messages.
 
+## 13. The first reliable message after connecting is sometimes a second late
+
+**Need.** Predictable command latency.
+
+**Today.** In CI, on a clean virtual link, a command normally crosses two
+bridges and is acknowledged in 50 to 100 ms. In about one run in five, the
+first reliable message in each direction after the bridges connect takes
+about 1.1 s to arrive, well after both sides logged
+`SecureSessionEstablished`, and the messages after it are fast again. The
+bridge's debug log (`reliable batch out` / `reliable batch in`) shows the
+time is spent between `send_message_with` on one side and
+`MessageReceived` on the other. It looks like a first attempt that is lost
+and resent after the SDK's retry delay, but nothing in the public API says
+why.
+
+**Ask.** A way to see why a message was resent (an event or a debug log
+line with the reason), and if the first message after a session is
+established is expected to be lost, a fix or a documented warm-up step.
+

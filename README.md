@@ -292,18 +292,25 @@ Example files: [examples/drone.toml](examples/drone.toml),
   peer runs through other Offline Protocol devices over Bluetooth LE (not
   tested with this bridge), expect a few kilobytes per second at best.
   Lower the budget and the telemetry rates to match the slowest hop.
-- **Latency.** Measured in CI, command to COMMAND_ACK through two bridges:
+- **Latency.** Command to COMMAND_ACK, measured in five CI runs on
+  2026-12-26 (`ci` workflow logs). "Later" is the four commands sent after
+  the first.
 
   | Path | Clean link | 64 kbit/s, 50 ms delay, 1% loss |
   |---|---|---|
-  | Two bridges, ArduPilot SITL | about 50 ms | 330 to 980 ms |
-  | Two bridges, pymavlink vehicle | about 100 ms | about 470 ms |
-  | Three bridges, relay in the middle | 250 to 400 ms | 1.2 to 1.6 s |
+  | Two bridges, ArduPilot SITL (mode, arm, takeoff) | 100 to 105 ms | 340 to 820 ms |
+  | Two bridges, pymavlink vehicle, later commands | 50 to 100 ms | 350 to 480 ms |
+  | Two bridges, pymavlink vehicle, first command | 50 to 100 ms; 1.1 to 1.3 s in 2 of 10 runs | 470 to 590 ms; 2.2 s in 1 of 10 runs |
+  | Three bridges, relay in the middle, later commands | 310 to 480 ms | 0.9 to 1.1 s |
+  | Three bridges, relay in the middle, first command | 230 to 440 ms; 1.3 s in 1 of 5 runs | 1.1 to 1.4 s |
 
-  A 5-item mission uploads in about 0.45 s on the clean link and 2.6 s on
-  the constrained one. Most of the clean-link time is the 50 ms flush
-  interval in each direction. Do not use the bridge for anything that needs
-  a fixed latency bound.
+  A 5-item mission to ArduPilot SITL uploads in about 0.6 s and reads back
+  in about 0.6 s on the clean link; on the constrained one, 2.6 to 3.0 s
+  up and 3.2 to 3.6 s back. Most of the clean-link time is the 50 ms flush
+  interval in each direction. The first reliable message in each direction
+  after the bridges connect sometimes takes about a second longer inside
+  the SDK; the cause is not known yet (docs/SDK-ASKS.md, item 13). Do not
+  use the bridge for anything that needs a fixed latency bound.
 - **What not to send.** Manual control (`MANUAL_CONTROL`,
   `RC_CHANNELS_OVERRIDE`, `SET_ATTITUDE_TARGET`), log downloads, image
   transfer (`ENCAPSULATED_DATA`) and RTCM corrections are dropped by default.

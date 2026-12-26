@@ -79,11 +79,18 @@ host = \"10.42.0.2:14600\"
 address = \"$AIR\"" "$GROUND_EP"
 
 start() { local ns="$1" name="$2"; shift 2; in_ns "$ns" "$@" >> "$WORK/$name.log" 2>&1 & echo $! > "$WORK/$name.pid"; }
-stop() { # name: SIGTERM, then wait for the process to go
-  local pid; pid="$(cat "$WORK/$1.pid")"
-  sudo pkill -TERM -f "run -c $WORK/$2.toml" || true
-  for _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
-  sudo pkill -KILL -f "run -c $WORK/$2.toml" 2>/dev/null || true
+stop() { # name config: SIGTERM, then wait until the bridge and every wrapper
+  # (sudo, faketime) are gone. faketime can exit before the bridge does, so
+  # waiting on the wrapper's pid is not enough: the next run would find the
+  # identity store still open.
+  local pat="run -c $WORK/$2.toml"
+  sudo pkill -TERM -f "$pat" || true
+  for _ in $(seq 1 50); do pgrep -f "$pat" >/dev/null || break; sleep 0.2; done
+  if pgrep -f "$pat" >/dev/null; then
+    echo "bridge $2 did not stop within 10 s; killing it"
+    sudo pkill -KILL -f "$pat" || true
+    for _ in $(seq 1 25); do pgrep -f "$pat" >/dev/null || break; sleep 0.2; done
+  fi
   rm -f "$WORK/$1.pid"
 }
 mark() { echo "$1 $(date +%s.%N)" >> "$WORK/phases.txt"; }
