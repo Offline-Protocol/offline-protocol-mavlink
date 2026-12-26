@@ -183,7 +183,10 @@ else
   fi
   # Stop the vehicle (python runs under sudo -u, so signal its process group).
   sudo pkill -TERM -f "fake_pair.py --role vehicle" || true
-  for _ in $(seq 1 20); do [ -f "$WORK/vehicle-stats.json" ] && break; sleep 0.5; done
+  sleep 2
+if pgrep -f "fake_pair.py --role vehicle" >/dev/null; then
+  echo "note: the vehicle script had not exited 2 s after SIGTERM; using its last saved counters"
+fi
   if [ -f "$WORK/vehicle-stats.json" ]; then
     cat "$WORK/vehicle-stats.json"; echo
     "$PY" - "$WORK/vehicle-stats.json" <<'PYCHK' || rc=1

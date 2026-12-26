@@ -36,7 +36,15 @@ def fail(msg):
     sys.exit(1)
 
 
-def vehicle(url, stop, signing, stats):
+def save_stats(path, stats):
+    """Writes the counters atomically, so a reader never sees half a file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(stats, f)
+    os.replace(tmp, path)
+
+
+def vehicle(url, stop, signing, stats, stats_path=None):
     if url.startswith("/"):
         m = mavutil.mavlink_connection(url, baud=57600, source_system=1, source_component=1)
     else:
@@ -44,9 +52,19 @@ def vehicle(url, stop, signing, stats):
     if signing:
         m.setup_signing(KEY, sign_outgoing=True)
     last_hb = 0.0
+    last_saved = 0.0
     n = 0
     while not stop.is_set():
         now = time.time()
+        if stats_path and now - last_saved >= 1.0:
+            # Saved every second as well as at exit, so the counters can be
+            # read even if the process is stuck when it is told to stop.
+            stats["attitude_sent"] = n
+            if signing:
+                stats["vehicle_goodsig"] = m.mav.signing.goodsig_count
+                stats["vehicle_badsig"] = m.mav.signing.badsig_count
+            save_stats(stats_path, stats)
+            last_saved = now
         if now - last_hb >= 1.0:
             m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_QUADROTOR,
                                  mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0)
@@ -87,13 +105,12 @@ def main():
     if args.role == "vehicle":
         signal.signal(signal.SIGTERM, lambda *a: stop.set())
         try:
-            vehicle(args.vehicle, stop, args.signing, stats)
+            vehicle(args.vehicle, stop, args.signing, stats, args.stats)
         except KeyboardInterrupt:
             pass
         log("vehicle stats: %s" % stats)
         if args.stats:
-            with open(args.stats, "w") as f:
-                json.dump(stats, f)
+            save_stats(args.stats, stats)
         return
     if args.role == "listener":
         # A passive ground station that only listens (as QGroundControl does

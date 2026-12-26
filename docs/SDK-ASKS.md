@@ -120,3 +120,22 @@ restored sessions.
 **Ask.** Document the typical bytes the envelope, MLS sealing and peer-stream
 framing add to a message of a given size, and the size of an
 acknowledgement.
+
+## 10. Ordered delivery per peer, as an option
+
+**Need.** MAVLink 2 signing rejects any frame whose timestamp is not newer
+than the last one accepted from the same sender, so frames from one vehicle
+must reach the ground station in the order they were sent, and exactly
+once.
+
+**Today.** Each message is delivered on its own. Messages of different
+priorities overtake each other, a resend can arrive after newer messages,
+and across a relay the same message can arrive twice. In CI, a three-bridge
+chain without the bridge's own ordering layer had one or two signed
+HEARTBEAT frames rejected per run. The bridge now stamps its own counters on
+every batch and reorders and deduplicates on the receiving side
+(`src/reorder.rs`), holding early batches for up to 2 s.
+
+**Ask.** An opt-in ordered, exactly-once delivery mode per peer (or per
+conversation), with a bounded hold time, so hosts do not each build their
+own sequencing.

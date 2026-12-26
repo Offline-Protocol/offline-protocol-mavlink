@@ -86,7 +86,10 @@ rc=0
 start air vehicle "$PY" "$HERE/fake_pair.py" --role vehicle --vehicle udpout:127.0.0.1:14551 --signing --stats "$WORK/vehicle-stats.json"
 in_ns ground "$PY" "$HERE/fake_pair.py" --role gcs --gcs udpout:127.0.0.1:14561 --timeout 180 --signing || rc=$?
 sudo pkill -TERM -f "fake_pair.py --role vehicle" || true
-for _ in $(seq 1 20); do [ -f "$WORK/vehicle-stats.json" ] && break; sleep 0.5; done
+sleep 2
+if pgrep -f "fake_pair.py --role vehicle" >/dev/null; then
+  echo "note: the vehicle script had not exited 2 s after SIGTERM; using its last saved counters"
+fi
 if [ -f "$WORK/vehicle-stats.json" ]; then
   cat "$WORK/vehicle-stats.json"; echo
   "$PY" - "$WORK/vehicle-stats.json" <<'PYCHK' || rc=1
