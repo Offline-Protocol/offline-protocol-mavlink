@@ -127,6 +127,15 @@ def main():
                 if len(d) > 9 and d[0] == 0xFD:
                     mid = d[7] | (d[8] << 8) | (d[9] << 16)
                     rejected[mid] = rejected.get(mid, 0) + 1
+                    if len(d) >= 25 and d[2] & 1:
+                        link = d[-13]
+                        ts = int.from_bytes(d[-12:-6], "little")
+                        key = (link, d[5], d[6])
+                        last = g.mav.signing.stream_timestamps.get(key)
+                        log("rejected signed frame: msgid=%d sys=%d comp=%d seq=%d link=%d ts=%d "
+                            "last_accepted_ts=%s %s" % (mid, d[5], d[6], d[4], link, ts, last,
+                                                          "repeat" if last == ts else
+                                                          ("older" if last is not None and ts < last else "")))
             return m
 
         g.recv_msg = recv_hook

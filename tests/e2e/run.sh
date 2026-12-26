@@ -80,7 +80,7 @@ if [ "$MODE" = "sitl" ]; then
   AIR_EP='[[endpoint]]
 name = "ardupilot"
 type = "tcp-client"
-remote = "127.0.0.1:${SITL_PORT:-5760}"'
+remote = "127.0.0.1:5760"'
 elif [ "${VARIANT:-udp}" = "serial-tcp" ]; then
   AIR_EP="[[endpoint]]
 name = \"vehicle-uart\"
@@ -133,6 +133,9 @@ if [ "$MODE" = "sitl" ]; then
   mkdir -p "$WORK/sitl"
   (cd "$WORK/sitl" && start air sitl "$SITL" --model + --speedup 1 --defaults "$PARM" -I0 --serial0 tcp:0 \
       --home -35.363261,149.165230,584,353)
+  # Let SITL finish booting before the bridge connects to it.
+  for _ in $(seq 1 60); do grep -q "on TCP port 5760" "$WORK/sitl.log" 2>/dev/null && break; sleep 0.5; done
+  sleep 3
 fi
 if [ "$MODE" = "fake" ] && [ "${VARIANT:-udp}" = "serial-tcp" ]; then
   # A virtual serial cable inside the air namespace: the bridge opens one
