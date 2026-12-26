@@ -116,9 +116,9 @@ Every `flush_interval_ms` (50 ms), each peer's queue is polled:
 
 Each batch becomes one SDK message, `opmav1:` plus base64 of a kind byte,
 three ordering counters and length-prefixed frames (the layout is in
-`src/wire.rs`). The counters are the sender's start time, a per-peer batch
-counter and a per-peer reliable index; the receiver uses them to restore
-send order (below).
+`src/wire.rs`). The counters are the sender's session id (one per run of
+the bridge, see "Restarts" below), a per-peer batch counter and a per-peer
+reliable index; the receiver uses them to restore send order (below).
 
 - **Reliable batch**: `send_message_with` at critical priority when it
   holds a command-family frame, high priority otherwise, with
@@ -136,8 +136,10 @@ send order (below).
 
 1. The SDK delivers a `MessageReceived` event with the sender's address,
    taken from the MLS session.
-2. The sender must be allowed (`mesh.allow`, `mesh.peers[].address`, or
-   `allow_any_peer`). Otherwise the batch is dropped and counted.
+2. The sender must be allowed to exchange MAVLink (`mesh.allow`,
+   `mesh.peers[].address` with `mavlink = true`, or `allow_any_peer`).
+   Otherwise the batch is dropped and counted (`refused`). Relay-only
+   addresses (`relay_allow`, `mavlink = false`) never pass this check.
 3. **Restore send order.** The SDK delivers each message on its own, and
    messages of different priorities, or a reliable message that had to be
    resent, can overtake each other, most of all across a relay. MAVLink 2
@@ -145,15 +147,22 @@ send order (below).
    - reliable batches are delivered in index order; one that arrives early
      waits for the ones before it for up to `reorder_hold_ms` (2 s), then
      the missing ones are skipped. A skipped batch that turns up later is
-     still delivered.
+     still delivered, once, out of order (counted as `late`). A signing
+     receiver may reject it if newer frames from the same sender were
+     delivered meanwhile; a late command is still better than a lost one.
    - a latest batch is delivered only if every reliable batch sent before
      it has been delivered and nothing newer has been. Otherwise it is
      dropped as stale; the next value replaces it anyway.
    - a batch that was already delivered (a resend that crossed its
      acknowledgement, or a copy over a second path) is dropped; signing
      receivers reject a repeated frame.
-   - a new sender start time (the other bridge restarted) starts the
-     counters over.
+   - the first batch seen from a peer sets the starting point, and the
+     reliable batches sent before it (up to 1024) are treated as possibly
+     still on their way: each is delivered once if it arrives. That is what
+     happens when this bridge restarts while the SDK on the other side holds
+     commands for it: telemetry usually arrives first, and the stored
+     commands, acknowledgements and STATUSTEXT follow and are delivered.
+   - a change of session id means the sender restarted (next section).
 4. Each frame is parsed again (it must be exactly one well-formed frame).
 5. **Dedup.** A frame seen in the last `dedup_window_ms` (sent or received)
    is dropped. This catches the same frame arriving twice, for example over
@@ -162,6 +171,63 @@ send order (below).
 7. **Route** to local endpoints by target, as above. A frame from the mesh
    is never sent to the mesh again. Relaying across more than one hop is the
    SDK's job, which keeps routing loops out of the bridge entirely.
+
+### Restarts
+
+Each run of a bridge has a session id: the time in milliseconds shifted up
+16 bits, with 16 random bits below, but always at least one more than the id
+of the previous run, which is kept in `data_dir/session-<name>`. So the id
+goes up across restarts even when the clock went back, which happens on a
+Raspberry Pi with no real-time clock and no network time: after a battery
+swap `fake-hwclock` can restore a time at or before the previous boot.
+
+On the receiving side, per peer:
+
+- A higher session id than the current one: the sender restarted. Reliable
+  batches still held from the old run are delivered now, in order, and
+  ordering starts again from the new run's batch.
+- A session id the receiver has moved away from (it remembers the last 4):
+  reliable batches from it are delivered once (`late`), for example
+  commands the restarted sender's SDK still had stored; latest batches are
+  dropped (`stale`).
+- A lower session id it has not seen: the same as an old one, at first. If
+  the session file was lost and the clock went back, the restarted sender
+  really does have a lower id. So when one such session keeps sending
+  telemetry (3 batches or more) for `max(5 s, 2 * reorder_hold_ms)` and
+  nothing from the current session was delivered meanwhile, the receiver
+  takes it as the sender's new run and starts from it. Commands from it are
+  delivered during the wait; telemetry resumes after it. A single straggler
+  from an old run never takes over, and a run that was taken over cannot
+  take back control with its own late batches.
+
+The `restarts` counter in `peer stats` counts both cases. CI tests a
+restart with the clock set back two minutes with and without the session
+file, a normal restart, and a receiver restart while the vehicle keeps
+sending (`tests/e2e/restart.sh`).
+
+## Relays
+
+A bridge in the middle (`examples/relay.toml`) lets two bridges that share
+no network reach each other. The end bridges each hold a stream to the
+relay and name the far end by address only. When an end sends to the far
+end, the SDK finds no direct stream and passes the MLS-sealed message to
+the relay's SDK, which forwards it. The message is sealed in the MLS session
+between the two ends, so the relay passes on ciphertext (a property of the
+SDK's design; this repository's tests check that the relay bridge receives
+no MAVLink, not the SDK's cryptography). The relay bridge itself takes no
+part in MAVLink, provided it is configured that way:
+
+- On the relay, the end addresses are in `relay_allow`, which admits their
+  streams and nothing else. It needs no endpoint.
+- On each end, the relay's `[[mesh.peers]]` entry has `mavlink = false`.
+  Without it the end treats the relay as a MAVLink peer: broadcast and
+  untargeted frames are queued for it too, so the first hop carries
+  everything twice and the per-peer budget no longer bounds what that hop
+  carries, and the relay could send MAVLink, commands included, to the
+  vehicle.
+
+CI checks both: the relay's `mesh_in` stays 0 and neither end logs peer
+stats for the relay.
 
 ## Traffic classes
 
@@ -198,6 +264,8 @@ A frame is dropped, and counted, when:
 - a reliable frame is not delivered before `command_ttl_ms` (the SDK drops
   it and reports `MessageFailed`);
 - it is a duplicate or an echo (`duplicates`, `echoes`);
+- it is latest-class and arrived out of order or from a sender's previous
+  run (`stale`);
 - an endpoint's write queue (512 frames) is full (`endpoint_overflow`);
 - it fails its CRC, uses an unknown incompatibility flag, or is an unknown
   message id with `forward_unknown = false`.
@@ -212,8 +280,8 @@ Counters are logged every `stats_interval_s` and at shutdown.
 - A peer stream starts with each side's identity assertion. Until it
   verifies, nothing on the stream is read as a message, and after 10 s
   without one the stream is closed.
-- The proved address must be allowed and must not be the bridge's own,
-  before the engine hears of it.
+- The proved address must be allowed (as a MAVLink peer or relay-only) and
+  must not be the bridge's own, before the engine hears of it.
 - One stream per address. When a second stream proves an address already
   held, the one opened by the lower address wins (compared as bytes), and of
   two opened by the same side, the newer. The loser is closed without
@@ -235,9 +303,11 @@ Counters are logged every `stats_interval_s` and at shutdown.
 | Serial device missing or unplugged | The endpoint retries every 2 s; nothing else stops. |
 | TCP client endpoint down (SITL restarting) | Retries every 2 s. |
 | Ground station silent | UDP server stops sending to a client after 60 s without traffic from it. |
+| Many local clients | A UDP server sends to at most 32 addresses (the least recently heard is dropped when a new one sends); a TCP server holds at most 16 clients and refuses more. |
 | Slow link | The byte budget holds telemetry back; commands still go. If the budget is set above what the link carries, frames queue in the SDK and TCP and latency grows; lower the budget. |
 | Malformed or foreign batch | Dropped and counted (`malformed`). |
-| Bridge restart | Identity and SDK delivery state persist in `data_dir`; sessions resume. Routes are relearned from traffic within a second or two. |
+| Bridge restart (either side) | Identity and SDK delivery state persist in `data_dir`, so the address and MLS session survive. The other bridge sees the new session id and starts ordering again (see "Restarts"); telemetry is back within a few seconds in CI. Commands the SDK stored for a restarting receiver are delivered after it comes back, if they have not expired. Routes are relearned from traffic within a second or two. |
+| Clock set back on restart | Covered by the session file. If that file is lost too, telemetry from the restarted bridge is accepted after `max(5 s, 2 * reorder_hold_ms)`; commands go through meanwhile. |
 | Wrong store key | The bridge refuses to start and says so. Nothing is deleted. |
 
 ## Threads

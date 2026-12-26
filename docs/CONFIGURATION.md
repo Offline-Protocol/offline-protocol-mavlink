@@ -18,7 +18,7 @@ every stream, send failure and dropped body.
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | required | Profile name, 1 to 64 letters, digits, `-` or `_`. With `app_label` it selects the identity in `data_dir`. Changing it creates a new identity with a new address. |
-| `data_dir` | required | Directory for the sealed identity (`identity/`) and delivery state (`state/`). Created with mode 0700. Back it up together with the store key. |
+| `data_dir` | required | Directory for the sealed identity (`identity/`), delivery state (`state/`) and the session id of the last run (`session-<name>`, see below). Created with mode 0700. Back it up together with the store key. |
 | `app_label` | `"op-mavlink"` | The SDK application label. Use the same value on every bridge of one deployment. Changing it creates a new identity. |
 | `store_key_env` | `"OFFLINE_PROTOCOL_STORE_KEY"` | Environment variable that holds the store key, 64 hex digits. |
 | `store_key_file` | unset | File that holds the store key (hex, surrounding whitespace ignored). Used instead of the environment variable when set. Keep it mode 0600. |
@@ -31,13 +31,23 @@ bridge refuses to start; delete `data_dir` to start over with a new address
 Only one process can open a `data_dir` at a time. `op-mavlink identity`
 fails while the bridge is running with the same `data_dir`.
 
+Every run of the bridge has a session id, which other bridges use to tell
+that it restarted. The id is based on the clock but is always higher than
+the last one, which is kept in `data_dir/session-<name>`, so restarts are
+recognised at once even on a computer whose clock goes back after a power
+cycle (a Raspberry Pi without a real-time clock or network time). If the
+file cannot be written, the bridge logs a warning and still runs; other
+bridges then accept its telemetry after a short wait instead of at once
+(see [ARCHITECTURE.md](ARCHITECTURE.md), "Restarts").
+
 ## `[mesh]`
 
 | Key | Default | Meaning |
 |---|---|---|
 | `listen` | unset | `ip:port` to accept peer streams on, for example `"0.0.0.0:14600"`. Unset means this bridge only dials out. |
 | `peers` | `[]` | Bridges to dial, as `[[mesh.peers]]` tables (below). |
-| `allow` | `[]` | Addresses (`off1...`) allowed to exchange MAVLink with this bridge, in addition to every `address` under `peers`. |
+| `allow` | `[]` | Addresses (`off1...`) allowed to exchange MAVLink with this bridge, in addition to every `address` under `peers` that has `mavlink = true`. |
+| `relay_allow` | `[]` | Addresses allowed to hold a peer stream with this bridge so the SDK can forward through it, but not to exchange MAVLink with it. On a relay, list the bridges it relays between here. An address cannot be in both `allow` and `relay_allow`. |
 | `allow_any_peer` | `false` | Admit any device that proves an identity. For lab use only: anyone who can reach `listen` could then send commands to your vehicle. |
 | `max_streams` | `16` | Peer streams held at once. Inbound streams are also capped at 12 in total and 4 per remote IP. |
 
@@ -47,6 +57,7 @@ fails while the bridge is running with the same `data_dir`.
 |---|---|---|
 | `host` | unset | `host:port` to dial. Host names are resolved at every attempt. The bridge keeps one stream up and reconnects with backoff from 1 s to 30 s. |
 | `address` | unset | The peer's address. When set, the stream must prove exactly this address or it is closed, and the address is allowed. |
+| `mavlink` | `true` | Exchange MAVLink with this peer. Set `false` for a relay: the stream is held so the SDK can forward messages through it, but the bridge sends the relay no MAVLink and drops any it sends. Needs `address`. |
 
 At least one of `host` and `address` is required. An entry with only
 `address` allows that peer without dialling it (it dials you). An entry
@@ -59,15 +70,17 @@ implementation does, so the pair settles on one stream.
 
 ## `[[endpoint]]`
 
-At least one endpoint is required. Each has a `type` and an optional
-`name` used in logs.
+At least one endpoint is required, except on a pure relay: a bridge with no
+MAVLink peers (only `relay_allow` or `mavlink = false` entries, and
+`allow_any_peer` off) may have none. Each endpoint has a `type` and an
+optional `name` used in logs.
 
 | `type` | Keys | Behaviour |
 |---|---|---|
 | `serial` | `device`, `baud` (default 57600) | Opens the port 8N1 without flow control. Reopens every 2 s while the device is missing. |
-| `udp-server` | `listen` | Binds `listen`. Sends to every address that sent it a datagram in the last 60 s. This is mavlink-router's server mode; MAVProxy `--master=udpout:HOST:PORT` and pymavlink `udpout:` connect to it. |
+| `udp-server` | `listen` | Binds `listen`. Sends to every address that sent it a datagram in the last 60 s, at most 32 of them; when a 33rd address sends, the one heard from least recently is dropped. This is mavlink-router's server mode; MAVProxy `--master=udpout:HOST:PORT` and pymavlink `udpout:` connect to it. |
 | `udp-client` | `remote`, `listen` (optional bind address) | Sends to `remote` and accepts datagrams from anyone. QGroundControl and Mission Planner listen on UDP 14550, so `remote = "127.0.0.1:14550"` reaches them. |
-| `tcp-server` | `listen` | Accepts TCP clients. Each client is a separate endpoint for routing. |
+| `tcp-server` | `listen` | Accepts TCP clients, at most 16 at once (more are refused with a warning). Each client is a separate endpoint for routing. |
 | `tcp-client` | `remote` | Connects to a TCP server (ArduPilot SITL on 5760, mavlink-router, MAVProxy `--out tcpin:`). Reconnects every 2 s. |
 
 MAVLink endpoints carry plain MAVLink. Bind servers to `127.0.0.1` unless
@@ -93,7 +106,7 @@ Frames read on one endpoint are also forwarded to the other local endpoints
 | `forward_unknown` | `true` | Forward message ids that are not in the bundled ArduPilot dialect (which includes `common`). Their CRC cannot be checked. They are treated as telemetry. |
 | `local_forwarding` | `true` | Forward frames between local endpoints, as mavlink-router does. Set `false` if another router already does this. |
 | `dedup_window_ms` | `1000` | An identical frame seen again within this window is a duplicate or an echo and is dropped. |
-| `reorder_hold_ms` | `2000` | A reliable batch that arrives before one sent earlier waits this long for it, then the bridge skips the missing one and moves on. Longer waits keep order through slower relays; shorter waits cut the delay a lost batch adds to the commands behind it. |
+| `reorder_hold_ms` | `2000` | A reliable batch that arrives before one sent earlier waits this long for it, then the bridge skips the missing one and moves on. Longer waits keep order through slower relays; shorter waits cut the delay a lost batch adds to the commands behind it. It also sets how long a receiver waits before it accepts telemetry from a peer whose session id went backwards: the longer of 5 s and twice this value. |
 | `stats_interval_s` | `60` | How often counters are logged at info level. `0` turns it off. |
 
 ### `[traffic.rates]`
@@ -202,6 +215,30 @@ address = "off1...drone"
 name = "qgroundcontrol"
 type = "udp-client"
 remote = "127.0.0.1:14550"
+```
+
+## Example: relay in the middle
+
+A bridge that only lets the SDK forward between two others, with no
+MAVLink of its own and no endpoint:
+
+```toml
+[node]
+name = "relay-1"
+data_dir = "/var/lib/op-mavlink"
+
+[mesh]
+listen = "0.0.0.0:14600"
+relay_allow = ["off1...drone", "off1...ground"]
+```
+
+and on each end bridge, the relay as a stream-only peer:
+
+```toml
+[[mesh.peers]]
+host = "10.42.1.1:14600"
+address = "off1...relay"
+mavlink = false
 ```
 
 More in [examples/](../examples).

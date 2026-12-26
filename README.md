@@ -45,15 +45,22 @@ flowchart LR
    MAVLink 2 both pass through, and MAVLink 2 signatures are never stripped
    or changed.
 2. Frames are sorted into three classes. Commands, acknowledgements, and
-   the mission, parameter, fence and rally protocols are **reliable**: each
-   one is delivered once, in order, ahead of telemetry. Telemetry is
-   **latest value only**: the bridge keeps the newest frame of each message
-   per vehicle and sends it at a configured rate (2 Hz by default, HEARTBEAT
-   at 1 Hz). Manual control streams and bulk transfers are **dropped**.
+   the mission, parameter, fence and rally protocols are **reliable**: they
+   go ahead of telemetry, are acknowledged and retried by the SDK, and the
+   receiving bridge delivers each one once and in send order. If one is
+   lost for longer than `reorder_hold_ms` (2 s), the bridge stops waiting
+   for it and delivers the ones behind it; if the lost one still turns up
+   later, it is delivered then, out of order. Telemetry is **latest value
+   only**: the bridge keeps the newest frame of each message per vehicle
+   and sends it at a configured rate (2 Hz by default, HEARTBEAT at 1 Hz).
+   Manual control streams and bulk transfers are **dropped**.
 3. Batches of frames travel as Offline Protocol messages to the other
    bridge's address. Reliable batches use the SDK's acknowledged delivery
    with an expiry (15 s by default), so a stale command is never acted on
-   late. Telemetry goes once over the direct link and is never retried.
+   late. Telemetry goes once over a direct link and is never retried. With
+   no direct link (for example through a relay), telemetry goes through the
+   SDK's acknowledged delivery with a 3 s expiry instead, so it can be
+   forwarded; set `telemetry_without_direct_link = "drop"` to not send it.
 4. The receiving bridge checks the sender is on its allow list, drops
    duplicates, and writes each frame to the local endpoints that need it,
    routing by system and component id the way mavlink-router does.
@@ -62,14 +69,26 @@ The details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quickstart (about 10 minutes)
 
-This runs both bridges on one Linux or macOS machine, with ArduPilot SITL or
-a pymavlink script on one side and MAVProxy on the other. On real hardware
-you do the same on two machines and change the addresses.
+This runs both bridges on one Linux or macOS machine, with a pymavlink
+vehicle (or ArduPilot SITL on Linux) on one side and a ground station on
+the other. On real hardware you do the same on two machines and change the
+addresses. CI runs this quickstart exactly as written, with the fake
+vehicle, on Linux and macOS (`tests/e2e/quickstart.sh`).
 
-### 1. Build or download
+### 1. Get the bridge
 
-From a release (Linux x86_64, arm64, armv7), unpack the tarball and put
-`op-mavlink` on your `PATH`. Or build from source with Rust 1.89 or newer:
+From a release (Linux x86_64, arm64, armv7): unpack the tarball and work
+inside its directory, which holds `op-mavlink`, these docs and the two test
+scripts used below (`tests/e2e/fake_pair.py`, `tests/e2e/sitl_check.py`):
+
+```bash
+tar xzf op-mavlink-0.1.1-linux-x86_64.tar.gz
+cd op-mavlink-0.1.1-linux-x86_64
+export PATH="$PWD:$PATH"
+```
+
+Or build from source with Rust 1.89 or newer (this is the only option on
+macOS):
 
 ```bash
 git clone https://github.com/Offline-Protocol/offline-protocol-mavlink
@@ -78,7 +97,17 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"
 ```
 
-### 2. Create a store key
+### 2. Install the Python tools
+
+The fake vehicle and the checks use pymavlink; MAVProxy is optional:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install pymavlink MAVProxy
+```
+
+### 3. Create a store key
 
 Each bridge seals its identity on disk with a 32-byte key you supply. Create
 one and keep it:
@@ -87,9 +116,10 @@ one and keep it:
 export OFFLINE_PROTOCOL_STORE_KEY="$(op-mavlink keygen)"
 ```
 
-### 3. Write two configurations
+### 4. Write two configurations
 
-`air.toml`, the vehicle side. ArduPilot SITL listens on TCP 5760:
+`air.toml`, the vehicle side. The autopilot (SITL, or the fake vehicle)
+listens on TCP 5760:
 
 ```toml
 [node]
@@ -105,7 +135,8 @@ type = "tcp-client"
 remote = "127.0.0.1:5760"
 ```
 
-`ground.toml`, the ground station side. MAVProxy will connect to UDP 14560:
+`ground.toml`, the ground station side. The ground station will connect to
+UDP 14560:
 
 ```toml
 [node]
@@ -121,7 +152,7 @@ type = "udp-server"
 listen = "127.0.0.1:14560"
 ```
 
-### 4. Let each side allow the other
+### 5. Let each side allow the other
 
 Print each bridge's address (this creates its identity the first time):
 
@@ -130,54 +161,87 @@ op-mavlink identity -c air.toml       # off1...  (call it AIR)
 op-mavlink identity -c ground.toml    # off1...  (call it GROUND)
 ```
 
-Add the ground address to `air.toml`, and the air address to the peer entry
-in `ground.toml`:
+Replace both files with these versions, which add the other side's
+address (one `allow` line in `air.toml`, one `address` line in
+`ground.toml`; put in your real addresses):
 
 ```toml
 # air.toml
+[node]
+name = "air"
+data_dir = "./air-data"
+
 [mesh]
 listen = "127.0.0.1:14600"
 allow = ["off1...GROUND"]
+
+[[endpoint]]
+name = "autopilot"
+type = "tcp-client"
+remote = "127.0.0.1:5760"
 ```
 
 ```toml
 # ground.toml
+[node]
+name = "ground"
+data_dir = "./ground-data"
+
 [[mesh.peers]]
 host = "127.0.0.1:14600"
 address = "off1...AIR"
+
+[[endpoint]]
+name = "gcs"
+type = "udp-server"
+listen = "127.0.0.1:14560"
 ```
 
 A bridge exchanges MAVLink only with addresses it allows. This is what stops
 another device on the network from sending commands to your vehicle.
+`op-mavlink check -c air.toml` confirms a file is valid.
 
-### 5. Run
+### 6. Run
 
 ```bash
 op-mavlink run -c air.toml &
 op-mavlink run -c ground.toml &
 ```
 
-Each prints `peer stream up` and then `secure session ready`.
+Each prints `peer stream up` and then `secure session ready`. The air
+bridge also warns `TCP connect failed; retrying every 2 s` until something
+listens on 5760 (next step). A warning from the SDK on the first run,
+`Key package private key no longer in provider storage`, is harmless (see
+[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
 
-### 6. Connect a vehicle and a ground station
+### 7. Connect a vehicle and a ground station
 
-Start ArduPilot SITL (or any MAVLink source on TCP 5760), then:
+**Option A, any machine: the fake vehicle.** It listens on 5760 like SITL,
+sends HEARTBEAT and 50 Hz ATTITUDE, and answers commands:
 
 ```bash
-mavproxy.py --master=udpout:127.0.0.1:14560
+python3 tests/e2e/fake_pair.py --role vehicle --vehicle tcpin:127.0.0.1:5760 &
+python3 tests/e2e/fake_pair.py --role gcs --gcs udpout:127.0.0.1:14560
 ```
 
-MAVProxy reports the vehicle online and shows its heartbeat and telemetry.
-Mode changes, arming, takeoff and mission upload and download go through
-both bridges; CI runs these against SITL with a pymavlink script
-(`tests/e2e/sitl_check.py`), which you can also run yourself:
+The second command is a ground station that checks HEARTBEAT, rate-limited
+ATTITUDE, a COMMAND_LONG round trip and 20 STATUSTEXT in order, and prints
+`PASS`.
+
+**Option B, Linux x86_64: ArduPilot SITL.** Download and start SITL as in
+[docs/INTEGRATION.md, Recipe 5](docs/INTEGRATION.md#recipe-5-ardupilot-sitl-in-a-lab-two-machines-or-two-namespaces)
+(it listens on TCP 5760), then run the same checks CI runs (mission upload
+and readback, GUIDED, arm, takeoff, land):
 
 ```bash
 python3 tests/e2e/sitl_check.py --gcs udpout:127.0.0.1:14560
 ```
 
-If you have no SITL, `tests/e2e/fake_pair.py` plays a vehicle and a ground
-station (see [docs/INTEGRATION.md](docs/INTEGRATION.md)).
+or watch it in MAVProxy:
+
+```bash
+mavproxy.py --master=udpout:127.0.0.1:14560
+```
 
 For two machines, set `listen = "0.0.0.0:14600"` on one side and use the
 other machine's IP in `[[mesh.peers]] host`.
@@ -186,9 +250,11 @@ other machine's IP in `[[mesh.peers]] host`.
 
 - **Release tarballs** for Linux x86_64, arm64 (Raspberry Pi 4/5 with a
   64-bit OS, Jetson) and armv7 (32-bit Raspberry Pi OS). Each holds the
-  binary, the systemd unit, example configurations and these docs.
-- **Debian packages** (`op-mavlink_<version>_<arch>.deb`, amd64, arm64,
-  armhf). The package installs `/usr/bin/op-mavlink`, a systemd unit
+  binary, the systemd unit, example configurations, these docs and the two
+  test scripts the quickstart uses.
+- **Debian packages** (`op-mavlink_<version>-1_<arch>.deb`, for example
+  `op-mavlink_0.1.1-1_arm64.deb`; amd64, arm64, armhf). Install with
+  `sudo apt install ./op-mavlink_0.1.1-1_arm64.deb`. The package installs `/usr/bin/op-mavlink`, a systemd unit
   (`op-mavlink.service`, not started until you enable it), a starting
   configuration in `/etc/op-mavlink/op-mavlink.toml`, creates the
   `op-mavlink` system user (in `dialout`, for serial ports) and generates a
@@ -208,7 +274,7 @@ One TOML file per bridge. Every option, with defaults, is in
 | Section | What it sets |
 |---|---|
 | `[node]` | Profile name, data directory, where the store key comes from |
-| `[mesh]` | Peer-stream listen address, peers to dial, allowed addresses |
+| `[mesh]` | Peer-stream listen address, peers to dial, allowed addresses, relay-only addresses |
 | `[[endpoint]]` | `serial`, `udp-server`, `udp-client`, `tcp-server`, `tcp-client` |
 | `[traffic]` | Byte budget per peer, flush interval, telemetry rates, expiries |
 | `[traffic.rates]` | Per-message rate in Hz, by name (`ATTITUDE = 4`) |
@@ -249,6 +315,11 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **Reliable frames expire.** A command not delivered within
   `command_ttl_ms` (15 s) is dropped by the SDK rather than delivered late.
 - **Peers.** At most 16 peer streams per bridge (12 inbound, 4 from one IP).
+- **Local clients.** A `udp-server` endpoint sends to at most 32 client
+  addresses, a `tcp-server` endpoint holds at most 16 clients.
+- **Restarts.** After either bridge restarts, telemetry is back within a
+  few seconds (measured in CI, below). Commands the SDK stored for a bridge
+  that was down are delivered when it is back, unless they expired.
 - **System ids must be unique** across everything connected through the
   bridges, as MAVLink requires.
 
@@ -266,10 +337,18 @@ Example files: [examples/drone.toml](examples/drone.toml),
   are dropped. `mesh.allow_any_peer = true` turns this off and is meant for
   lab use only.
 - **What the SDK encrypts.** Every batch of MAVLink frames is sealed with
-  MLS (RFC 9420) in a 1:1 session between the two bridges, so relays and
-  anyone on the network see only ciphertext. The receiving bridge learns the
-  sender's address from the MLS session, not from anything a relay could
-  change.
+  MLS (RFC 9420) in a 1:1 session between the two bridges, so anyone on the
+  network, and a relay in the middle, sees only ciphertext. The receiving
+  bridge learns the sender's address from the MLS session, not from
+  anything a relay could change. This is the SDK's design; CI checks that a
+  correctly configured relay bridge receives no MAVLink, not the
+  cryptography itself.
+- **Relays.** A relay must be configured as relay-only (`relay_allow` on
+  the relay, `mavlink = false` for it on the ends; see
+  [Recipe 6b](docs/INTEGRATION.md#recipe-6b-a-relay-in-the-middle)).
+  Listed as an ordinary peer instead, it becomes a MAVLink peer of both
+  ends: it receives and decrypts their MAVLink and can send commands to the
+  vehicle.
 - **What is exposed on the local network.** The `mesh.listen` TCP port, and
   any MAVLink endpoint you bind to a non-loopback address. MAVLink endpoints
   are plain, unauthenticated MAVLink: bind them to `127.0.0.1` or to an

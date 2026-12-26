@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Ground-side recorder and checker for the bridge restart test.
 
-record: connects to a ground bridge endpoint, sends a GCS HEARTBEAT ten
-times a second (so a restarted UDP server learns this address at once), and
-appends one JSON line per HEARTBEAT and per "tick N" STATUSTEXT from sysid 1
-to an events file, until SIGTERM. Survives the bridge going away.
+record: listens for a ground bridge's udp-client endpoint, sends a GCS
+HEARTBEAT every second and a COMMAND_LONG every 3 s, and appends one JSON
+line per HEARTBEAT, COMMAND_ACK and "tick N" STATUSTEXT from sysid 1 to an
+events file, until SIGTERM. Survives the bridge going away.
 
 check: reads the events file and a phases file written by restart.sh, and
 checks each phase (see restart.sh).
@@ -35,15 +35,22 @@ def record(args):
     m = mavutil.mavlink_connection(args.gcs, source_system=255, source_component=190)
     out = open(args.events, "a", buffering=1)
     last_hb = 0.0
+    last_cmd = 0.0
     while not stop:
         now = time.time()
-        if now - last_hb >= 0.1:
-            try:
+        try:
+            if now - last_hb >= 1.0:
                 m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS,
                                      mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
-            except OSError:
-                pass
-            last_hb = now
+                last_hb = now
+            if now - last_cmd >= 3.0:
+                m.mav.command_long_send(1, 1, mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, 0,
+                                        148, 0, 0, 0, 0, 0, 0)
+                out.write(json.dumps({"t": now, "cmd": 1}) + "\n")
+                last_cmd = now
+        except (OSError, AttributeError):
+            # udpin has nobody to send to until the bridge has sent once.
+            pass
         try:
             msg = m.recv_match(blocking=True, timeout=0.05)
         except OSError:
@@ -54,6 +61,8 @@ def record(args):
         t = msg.get_type()
         if t == "HEARTBEAT":
             out.write(json.dumps({"t": time.time(), "hb": 1}) + "\n")
+        elif t == "COMMAND_ACK":
+            out.write(json.dumps({"t": time.time(), "ack": 1}) + "\n")
         elif t == "STATUSTEXT" and msg.text.startswith("tick "):
             out.write(json.dumps({"t": time.time(), "tick": int(msg.text.split()[1])}) + "\n")
 
@@ -91,41 +100,54 @@ def check(args):
             phases[k] = float(v)
     ok = True
     hb = [e["t"] for e in ev if "hb" in e]
+    acks = [e["t"] for e in ev if "ack" in e]
     ticks = [(e["t"], e["tick"]) for e in ev if "tick" in e]
     report = {}
 
-    def first_hb_after(t):
-        later = [x for x in hb if x > t]
+    def fail(msg):
+        nonlocal ok
+        log("FAIL: " + msg)
+        ok = False
+
+    def first_after(times, t):
+        later = [x for x in times if x > t]
         return later[0] - t if later else None
 
-    # Telemetry comes back after each restart, within the limit given.
-    names = ("sender_restart_kept", "sender_restart_lost", "sender_restart_normal",
-             "receiver_restart")
-    limits = {"sender_restart_lost": 45.0, "receiver_restart": 30.0}
+    names = ["sender_restart_kept", "sender_restart_lost", "sender_restart_normal",
+             "receiver_restart"]
+    hb_limit = {"sender_restart_lost": 45.0}
     for i, name in enumerate(names):
         if name + "_up" not in phases:
             continue
-        # For information: ticks (reliable class) received in this phase.
+        up = phases[name + "_up"]
         end = phases.get(names[i + 1] + "_down", float("inf")) if i + 1 < len(names) else float("inf")
-        report[name + "_ticks"] = len([n for t, n in ticks if phases[name + "_up"] < t < end])
-    for name in names:
-        limit = limits.get(name, 20.0)
-        if name + "_up" not in phases:
-            continue
-        gap = first_hb_after(phases[name + "_up"])
-        report[name + "_heartbeat_s"] = None if gap is None else round(gap, 1)
+        r = {}
+        # Telemetry: HEARTBEAT back within the limit, then steady.
+        gap = first_after(hb, up)
+        r["heartbeat_s"] = None if gap is None else round(gap, 1)
+        limit = hb_limit.get(name, 20.0)
         if gap is None or gap > limit:
-            log("FAIL: %s: HEARTBEAT came back after %s s (limit %.0f s)" % (name, gap, limit))
-            ok = False
+            fail("%s: HEARTBEAT came back after %s s (limit %.0f s)" % (name, gap, limit))
         else:
-            log("%s: HEARTBEAT back %.1f s after the bridge restarted" % (name, gap))
-        # And keeps flowing: at least one every 3 s over the next 10 s.
-        if gap is not None:
-            start = phases[name + "_up"] + gap
-            window = [x for x in hb if start <= x <= start + 10]
-            if len(window) < 3:
-                log("FAIL: %s: only %d HEARTBEAT in the 10 s after it came back" % (name, len(window)))
-                ok = False
+            window = [x for x in hb if up + gap <= x <= up + gap + 10]
+            if len(window) < 7:
+                fail("%s: only %d HEARTBEAT in the 10 s after it came back" % (name, len(window)))
+        # Reliable class both ways: a COMMAND_ACK (ground station command
+        # to the vehicle, acknowledgement back) and the vehicle's ticks.
+        gap = first_after(acks, up)
+        r["command_ack_s"] = None if gap is None or up + gap > end else round(gap, 1)
+        if r["command_ack_s"] is None or r["command_ack_s"] > 25:
+            fail("%s: no COMMAND_ACK within 25 s of the restart" % name)
+        tick_times = [t for t, _ in ticks if up < t < end]
+        r["ticks"] = len(tick_times)
+        if not tick_times or tick_times[0] - up > 25:
+            fail("%s: no tick STATUSTEXT within 25 s of the restart" % name)
+        else:
+            steady = [t for t in tick_times if tick_times[0] <= t <= tick_times[0] + 8]
+            if len(steady) < 6:
+                fail("%s: ticks did not keep flowing (%d in 8 s)" % (name, len(steady)))
+        log("%s: %s" % (name, json.dumps(r)))
+        report[name] = r
 
     # No tick is delivered twice.
     seen = {}
@@ -135,35 +157,25 @@ def check(args):
     report["ticks_received"] = len(seen)
     report["ticks_twice"] = twice
     if twice:
-        log("FAIL: ticks delivered more than once: %s" % twice)
-        ok = False
+        fail("ticks delivered more than once: %s" % twice)
 
     # Ticks the vehicle sent while the ground bridge was down: the SDK
-    # stores them and they must arrive after the restart (within the
-    # 15 s command expiry; the outage is shorter).
-    if "receiver_restart_down" in phases and args.vehicle_stats:
+    # stores them and they must all arrive after the restart (the outage is
+    # shorter than the 15 s command expiry).
+    if "receiver_restart_down" in phases:
         down, up = phases["receiver_restart_down"], phases["receiver_restart_up"]
-        # Ticks received before the outage, and the first after it, bound
-        # which numbers were sent during it.
         before = [n for t, n in ticks if t < down]
         after = [n for t, n in ticks if t > up]
         if before and after:
             last_before = max(before)
-            later = sorted(set(after))
-            # Every number from the last one before the outage up to the
-            # highest received after it must be there.
-            missing = [n for n in range(last_before + 1, max(later) + 1) if n not in seen]
+            missing = [n for n in range(last_before + 1, max(after) + 1) if n not in seen]
             report["outage_ticks_missing"] = missing
-            report["outage_ticks_delivered"] = len([n for n in later if n <= last_before + 12])
             if missing:
-                log("FAIL: ticks missing after the ground bridge restarted: %s" % missing)
-                ok = False
+                fail("ticks missing after the ground bridge restarted: %s" % missing)
             else:
-                log("receiver_restart: every tick sent while the ground bridge was down arrived "
-                    "(%d after the last one seen before the outage)" % (max(later) - last_before))
+                log("receiver_restart: every tick sent while the ground bridge was down arrived")
         else:
-            log("FAIL: no ticks around the receiver restart (before=%d after=%d)" % (len(before), len(after)))
-            ok = False
+            fail("no ticks around the receiver restart (before=%d after=%d)" % (len(before), len(after)))
 
     print(json.dumps(report))
     if args.report:

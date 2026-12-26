@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+pub mod clock;
 pub mod config;
 pub mod endpoint;
 pub mod frame;

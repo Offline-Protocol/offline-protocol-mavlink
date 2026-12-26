@@ -1,9 +1,16 @@
-# A bridge with no MAVLink of its own that only holds peer streams, for
-# example a mast or a vehicle in the middle of a convoy. MAVLink between the
-# two other bridges is relayed by the SDK's mesh, not by this bridge.
-# The two end bridges each dial this one and list each other as peers by
-# address only (see docs/INTEGRATION.md, Recipe 6). CI tests one relay
-# between two bridges (tests/e2e/relay.sh).
+# A bridge in the middle, for example on a mast or on a vehicle in the
+# middle of a convoy, that lets the SDK forward between two other bridges
+# that cannot reach each other. It has no MAVLink of its own: no endpoint,
+# and it neither sends MAVLink to the end bridges nor accepts any from them.
+# It passes on their encrypted messages and cannot read them.
+#
+# Each end bridge dials this one as a stream-only peer
+#   [[mesh.peers]]
+#   host = "<this machine>:14600"
+#   address = "off1...relay"
+#   mavlink = false
+# and lists the far end as a peer by address only (see docs/INTEGRATION.md,
+# Recipe 6b). CI tests one relay between two bridges (tests/e2e/relay.sh).
 
 [node]
 name = "relay-1"
@@ -11,10 +18,4 @@ data_dir = "/var/lib/op-mavlink"
 
 [mesh]
 listen = "0.0.0.0:14600"
-allow = ["off1REPLACE_WITH_DRONE_ADDRESS", "off1REPLACE_WITH_GROUND_ADDRESS"]
-
-# One endpoint is required; a loopback UDP server nobody uses is harmless.
-[[endpoint]]
-name = "unused"
-type = "udp-server"
-listen = "127.0.0.1:14599"
+relay_allow = ["off1REPLACE_WITH_DRONE_ADDRESS", "off1REPLACE_WITH_GROUND_ADDRESS"]

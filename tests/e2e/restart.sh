@@ -3,18 +3,20 @@
 # pymavlink vehicle that sends HEARTBEAT, ATTITUDE and a numbered STATUSTEXT
 # every second, and a ground-side recorder. Then, in order:
 #
-#   sender_restart_kept  the vehicle bridge restarts with its clock set two
-#                        minutes back (libfaketime), session file kept.
-#                        HEARTBEAT must be back within 20 s.
-#   sender_restart_lost  the same, with the session file deleted first, so
-#                        the new run's session id is lower than the last
-#                        one. HEARTBEAT must be back within 45 s.
+#   sender_restart_kept    the vehicle bridge restarts with its clock set two
+#                          minutes back (libfaketime), session file kept.
+#   sender_restart_lost    the same, with the session file deleted first, so
+#                          the new run's session id is lower than the last.
 #   sender_restart_normal  the vehicle bridge restarts with the real clock.
-#                        HEARTBEAT must be back within 20 s.
-#   receiver_restart     the ground bridge is stopped for 8 s and started
-#                        again. HEARTBEAT must be back within 30 s, and every
-#                        numbered STATUSTEXT the vehicle sent while it was
-#                        down must arrive, none twice.
+#   receiver_restart       the ground bridge is stopped for 8 s and started
+#                          again; every numbered STATUSTEXT the vehicle sent
+#                          meanwhile must arrive.
+#
+# After each: HEARTBEAT back within 20 s (45 s when the session file was
+# lost) and steady; a COMMAND_LONG from the ground station acknowledged,
+# and the vehicle's numbered STATUSTEXT flowing again, within 25 s; no
+# STATUSTEXT delivered twice. With the clock two minutes back, both bridges
+# must log that the peer's clock differs.
 #
 #   restart.sh <op-mavlink>
 # Needs: Linux, sudo, iproute2, iptables, faketime, python3 with pymavlink.
@@ -40,7 +42,7 @@ trap cleanup EXIT
 "$HERE/netns.sh" down
 "$HERE/netns.sh" up clean
 
-cfg() { # name mesh-block endpoint-port
+cfg() { # name mesh-block endpoint-block
   cat > "$WORK/$1.toml" <<CFG
 [node]
 name = "$1"
@@ -49,25 +51,32 @@ store_key_file = "$WORK/store.key"
 
 $2
 
-[[endpoint]]
-type = "udp-server"
-listen = "127.0.0.1:$3"
+$3
 
 [traffic]
 stats_interval_s = 5
 CFG
 }
-cfg air "[mesh]" 14551; cfg ground "[mesh]" 14561
+# The vehicle sends to a UDP server; the ground bridge sends to the recorder
+# with a udp-client endpoint (as toward QGroundControl), so frames that
+# arrive right after a ground restart have somewhere to go at once.
+AIR_EP='[[endpoint]]
+type = "udp-server"
+listen = "127.0.0.1:14551"'
+GROUND_EP='[[endpoint]]
+type = "udp-client"
+remote = "127.0.0.1:14570"'
+cfg air "[mesh]" "$AIR_EP"; cfg ground "[mesh]" "$GROUND_EP"
 AIR="$("$BIN" identity -c "$WORK/air.toml")"
 GROUND="$("$BIN" identity -c "$WORK/ground.toml")"
 cfg air "[mesh]
 listen = \"10.42.0.2:14600\"
-allow = [\"$GROUND\"]" 14551
+allow = [\"$GROUND\"]" "$AIR_EP"
 cfg ground "[mesh]
 listen = \"10.42.0.1:14600\"
 [[mesh.peers]]
 host = \"10.42.0.2:14600\"
-address = \"$AIR\"" 14561
+address = \"$AIR\"" "$GROUND_EP"
 
 start() { local ns="$1" name="$2"; shift 2; in_ns "$ns" "$@" >> "$WORK/$name.log" 2>&1 & echo $! > "$WORK/$name.pid"; }
 stop() { # name: SIGTERM, then wait for the process to go
@@ -87,7 +96,7 @@ start air bridge-air "$BIN" run -c "$WORK/air.toml"
 start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"
 sleep 2
 start air vehicle "$PY" "$HERE/fake_pair.py" --role vehicle --vehicle udpout:127.0.0.1:14551 --ticks --stats "$WORK/vehicle-stats.json"
-start ground recorder "$PY" "$HERE/restart_check.py" record --gcs udpout:127.0.0.1:14561 --events "$EV"
+start ground recorder "$PY" "$HERE/restart_check.py" record --gcs udpin:127.0.0.1:14570 --events "$EV"
 "$PY" "$HERE/restart_check.py" wait-hb --events "$EV" --after 0 --timeout 60
 sleep 10
 
@@ -128,6 +137,13 @@ start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"
 "$PY" "$HERE/restart_check.py" wait-hb --events "$EV" --after "$(tail -1 "$WORK/phases.txt" | cut -d' ' -f2)" --timeout 40 || true
 sleep 15
 
+for n in air ground; do
+  if grep -q "peer's clock differs" "$WORK/bridge-$n.log"; then
+    echo "$n bridge noticed the clock difference: $(grep "peer's clock differs" "$WORK/bridge-$n.log" | tail -1 | grep -o 'ahead_ms=[-0-9]*')"
+  else
+    echo "FAIL: the $n bridge never warned about the two-minute clock difference"; clockfail=1
+  fi
+done
 sudo pkill -TERM -f "restart_check.py record" || true
 sudo pkill -TERM -f "fake_pair.py --role vehicle" || true
 sleep 2
@@ -135,6 +151,7 @@ cat "$WORK/phases.txt"
 rc=0
 "$PY" "$HERE/restart_check.py" check --events "$EV" --phases "$WORK/phases.txt" \
     --vehicle-stats "$WORK/vehicle-stats.json" --report "$WORK/report-restart.json" || rc=$?
+[ -n "${clockfail:-}" ] && rc=1
 echo "---- ground bridge peer stats"; grep "peer stats" "$WORK/bridge-ground.log" | tail -n 8 || true
 echo "---- air bridge log (tail)"; tail -n 20 "$WORK/bridge-air.log" || true
 echo "---- ground bridge log (tail)"; tail -n 30 "$WORK/bridge-ground.log" || true

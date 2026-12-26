@@ -127,6 +127,7 @@ impl Sequencer {
             session: self.session,
             batch: self.next_batch,
             reliable: self.next_reliable,
+            sent_ms: 0,
         };
         self.next_batch += 1;
         if kind == Kind::Reliable {
@@ -173,6 +174,8 @@ struct Held {
 struct Current {
     id: u64,
     next_reliable: u64,
+    /// Reliable batches the sender says it sent (from latest batches).
+    promised: u64,
     last_batch: Option<u64>,
     held: BTreeMap<u64, Held>,
     skipped: BTreeSet<u64>,
@@ -251,6 +254,7 @@ impl Reorder {
         self.cur = Some(Current {
             id: h.session,
             next_reliable: h.reliable,
+            promised: h.reliable,
             last_batch: None,
             held: BTreeMap::new(),
             skipped: before(h.reliable),
@@ -395,7 +399,7 @@ impl Reorder {
                         c.next_reliable += 1;
                         out.extend(frames.take());
                         drain(c, &mut out);
-                        c.gap_since = if c.held.is_empty() { None } else { Some(now) };
+                        c.gap_since = if open_gap(c) { Some(now) } else { None };
                     } else {
                         self.stats.held += 1;
                         c.held.insert(
@@ -416,8 +420,12 @@ impl Reorder {
                     if c.last_batch == Some(h.batch) {
                         self.stats.repeated += 1;
                     } else if h.reliable > c.next_reliable {
-                        // An earlier reliable batch is still missing.
+                        // An earlier reliable batch is still missing. If it
+                        // never comes (the SDK dropped it), the gap is given
+                        // up on after the hold time like any other.
                         self.stats.stale += 1;
+                        c.promised = c.promised.max(h.reliable);
+                        c.gap_since.get_or_insert(now);
                     } else if c.last_batch.is_some_and(|b| h.batch < b) {
                         // Overtaken by a newer batch.
                         self.stats.stale += 1;
@@ -452,19 +460,25 @@ impl Reorder {
     }
 }
 
+/// Whether reliable batches are known to be missing.
+fn open_gap(c: &Current) -> bool {
+    !c.held.is_empty() || c.promised > c.next_reliable
+}
+
 fn skip(c: &mut Current, out: &mut Vec<Vec<Vec<u8>>>, now: Instant) {
-    if let Some((&first, _)) = c.held.iter().next() {
-        let from = c
-            .next_reliable
-            .max(first.saturating_sub(MAX_SKIPPED as u64));
-        c.skipped.extend(from..first);
+    // Up to the first held batch, or, with none held, up to what latest
+    // batches said had been sent.
+    let to = c.held.keys().next().copied().unwrap_or(c.promised);
+    if to > c.next_reliable {
+        let from = c.next_reliable.max(to.saturating_sub(MAX_SKIPPED as u64));
+        c.skipped.extend(from..to);
         while c.skipped.len() > MAX_SKIPPED {
             c.skipped.pop_first();
         }
-        c.next_reliable = first;
+        c.next_reliable = to;
         drain(c, out);
     }
-    c.gap_since = if c.held.is_empty() { None } else { Some(now) };
+    c.gap_since = if open_gap(c) { Some(now) } else { None };
 }
 
 fn drain(c: &mut Current, out: &mut Vec<Vec<Vec<u8>>>) {
@@ -473,6 +487,7 @@ fn drain(c: &mut Current, out: &mut Vec<Vec<Vec<u8>>>) {
         c.next_reliable += 1;
         out.push(h.frames);
     }
+    c.promised = c.promised.max(c.next_reliable);
 }
 
 fn note_batch(c: &mut Current, batch: u64) {
@@ -876,5 +891,44 @@ mod tests {
         let (n, _) = telemetry_for(&mut rx, &mut run, t0 + Duration::from_secs(200), 5);
         assert_eq!(n, 5);
         assert_eq!(rx.stats.restarts, 1);
+    }
+
+    #[test]
+    fn telemetry_resumes_when_a_reliable_batch_never_arrives() {
+        // The SDK dropped a reliable batch (for example it expired) and no
+        // later one follows: latest batches name it as sent, so they are
+        // held back at first, then flow again after the hold time.
+        let mut p = Pair::new();
+        let first = p.tx.stamp(Kind::Latest);
+        assert_eq!(tags(p.rx.accept(Kind::Latest, first, f(0), p.t0)), vec![0]);
+        let _dropped = p.tx.stamp(Kind::Reliable);
+        let mut delivered_after = None;
+        for i in 1..=60u64 {
+            let at = p.t0 + Duration::from_millis(100 * i);
+            let mut got = tags(p.rx.tick(at));
+            let h = p.tx.stamp(Kind::Latest);
+            got.extend(tags(p.rx.accept(Kind::Latest, h, f(1), at)));
+            if !got.is_empty() && delivered_after.is_none() {
+                delivered_after = Some(at.duration_since(p.t0));
+            }
+        }
+        let after = delivered_after.expect("telemetry resumed");
+        assert!(
+            after >= HOLD && after <= HOLD + Duration::from_millis(200),
+            "{after:?}"
+        );
+        assert_eq!(p.rx.stats.skipped, 1);
+        // If the dropped batch turns up after all, it is still delivered once.
+        let mut p2 = Pair::new();
+        let t0 = p2.tx.stamp(Kind::Latest);
+        assert_eq!(tags(p2.rx.accept(Kind::Latest, t0, f(0), p2.t0)), vec![0]);
+        let a = p2.tx.stamp(Kind::Reliable);
+        let t = p2.tx.stamp(Kind::Latest);
+        assert!(p2.rx.accept(Kind::Latest, t, f(1), p2.t0).is_empty());
+        p2.rx.tick(p2.t0 + HOLD);
+        assert_eq!(
+            tags(p2.rx.accept(Kind::Reliable, a, f(2), p2.t0 + HOLD)),
+            vec![2]
+        );
     }
 }

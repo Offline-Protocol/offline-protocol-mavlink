@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::clock::{PeerClock, WARN_MS};
 use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
@@ -49,6 +50,16 @@ struct Peer {
     linked: bool,
     seq: Sequencer,
     reorder: Reorder,
+    clock: PeerClock,
+    /// Clock offset last warned about.
+    clock_warned: Option<i64>,
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 struct State {
@@ -78,6 +89,8 @@ impl State {
                 linked: false,
                 seq: Sequencer::new(session),
                 reorder: Reorder::new(hold),
+                clock: PeerClock::default(),
+                clock_warned: None,
             })
     }
 
@@ -154,10 +167,26 @@ impl State {
                 return;
             }
         };
-        let ready = self
-            .peer(&from, now)
-            .reorder
-            .accept(kind, header, frames, now);
+        let peer = self.peer(&from, now);
+        let ready = peer.reorder.accept(kind, header, frames, now);
+        if peer.reorder.session() == Some(header.session) {
+            peer.clock
+                .sample(header.session, header.sent_ms, wall_ms(), now);
+            if let Some(ahead) = peer.clock.ahead_ms(now) {
+                let worth = ahead.abs() >= WARN_MS
+                    && peer
+                        .clock_warned
+                        .is_none_or(|w| (w - ahead).abs() >= WARN_MS.max(ahead.abs() / 10));
+                if worth {
+                    peer.clock_warned = Some(ahead);
+                    warn!(
+                        peer = %from,
+                        ahead_ms = ahead,
+                        "this peer's clock differs from ours; message expiry is adjusted for it, but keep the clocks in sync (see docs/TROUBLESHOOTING.md)"
+                    );
+                }
+            }
+        }
         for frames in ready {
             self.deliver(&from, frames, now);
         }
@@ -200,23 +229,28 @@ impl State {
         for (from, frames) in ready {
             self.deliver(&from, frames, now);
         }
+        let sent_ms = wall_ms();
         for (address, peer) in self.peers.iter_mut() {
+            // The SDK's expiry is judged by the receiver's clock: allow for
+            // how far ahead it is (see crate::clock).
+            let allowance = peer.clock.expiry_allowance_ms(now);
             for batch in peer.queue.poll(now, &self.policy) {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {
                         critical: batch.critical,
-                        ttl_ms: self.command_ttl_ms,
+                        ttl_ms: self.command_ttl_ms + allowance,
                     },
                     wire::Kind::Latest => {
                         if !peer.linked && fallback.is_none() {
                             continue;
                         }
                         SendMode::Telemetry {
-                            fallback_ttl_ms: fallback,
+                            fallback_ttl_ms: fallback.map(|t| t + allowance),
                         }
                     }
                 };
-                let header = peer.seq.stamp(batch.kind);
+                let mut header = peer.seq.stamp(batch.kind);
+                header.sent_ms = sent_ms;
                 let content = wire::encode(batch.kind, header, &batch.frames);
                 let _ = engine.send(Command::Send {
                     peer: address.clone(),
@@ -227,7 +261,7 @@ impl State {
         }
     }
 
-    fn log_stats(&self) {
+    fn log_stats(&mut self) {
         let c = &self.counters;
         info!(
             local_in = c.local_in,
@@ -242,7 +276,12 @@ impl State {
             endpoints = self.endpoints.len(),
             "stats"
         );
-        for (address, p) in &self.peers {
+        let now = Instant::now();
+        for (address, p) in self.peers.iter_mut() {
+            let clock = p
+                .clock
+                .ahead_ms(now)
+                .map_or_else(|| "unknown".to_string(), |v| v.to_string());
             let s = p.queue.stats;
             info!(
                 peer = %address,
@@ -261,6 +300,7 @@ impl State {
                 stale = p.reorder.stats.stale,
                 repeated = p.reorder.stats.repeated,
                 restarts = p.reorder.stats.restarts,
+                clock_ahead_ms = clock,
                 "peer stats"
             );
         }
