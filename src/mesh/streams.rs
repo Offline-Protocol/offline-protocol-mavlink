@@ -47,8 +47,12 @@ pub enum LinkEvent {
 /// Who may connect.
 #[derive(Debug, Clone)]
 pub struct Admission {
-    /// Allowed addresses; empty with `any` false means nobody.
+    /// Addresses allowed to exchange MAVLink; empty with `any` false means
+    /// nobody.
     pub allow: HashSet<String>,
+    /// Addresses allowed to hold a stream (so the SDK can forward through
+    /// them) but not to exchange MAVLink.
+    pub relay: HashSet<String>,
     /// Admit any proved address.
     pub any: bool,
 }
@@ -57,6 +61,11 @@ impl Admission {
     /// Whether `address` may exchange MAVLink with this bridge.
     pub fn admits(&self, address: &str) -> bool {
         self.any || self.allow.contains(address)
+    }
+
+    /// Whether `address` may hold a peer stream with this bridge.
+    pub fn admits_stream(&self, address: &str) -> bool {
+        self.admits(address) || self.relay.contains(address)
     }
 }
 
@@ -207,7 +216,7 @@ impl Streams {
         if address == self.inner.local {
             return Claim::Refused("the stream proves this bridge's own address");
         }
-        if !self.inner.admission.admits(address) {
+        if !self.inner.admission.admits_stream(address) {
             return Claim::Refused("the address is not on the allow list");
         }
         let mut t = self.inner.table.lock().expect("stream table");
@@ -454,12 +463,19 @@ mod tests {
     fn admission() {
         let a = Admission {
             allow: ["off1x".to_string()].into_iter().collect(),
+            relay: ["off1r".to_string()].into_iter().collect(),
             any: false,
         };
         assert!(a.admits("off1x"));
+        assert!(a.admits_stream("off1x"));
         assert!(!a.admits("off1y"));
+        assert!(!a.admits_stream("off1y"));
+        // A relay holds a stream but exchanges no MAVLink.
+        assert!(a.admits_stream("off1r"));
+        assert!(!a.admits("off1r"));
         let any = Admission {
             allow: HashSet::new(),
+            relay: HashSet::new(),
             any: true,
         };
         assert!(any.admits("off1y"));

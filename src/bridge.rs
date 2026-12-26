@@ -13,7 +13,7 @@ use crate::frame::{parse_one, Frame, UnknownPolicy};
 use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
 use crate::mesh::streams::{Admission, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
-use crate::reorder::{Reorder, Sequencer};
+use crate::reorder::{next_session, Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
 use crate::scheduler::{Limits, PeerQueue};
 use crate::wire;
@@ -144,7 +144,7 @@ impl State {
     fn on_mesh(&mut self, from: String, content: &str, now: Instant) {
         if !self.admission.admits(&from) {
             self.counters.refused_senders += 1;
-            warn!(peer = %from, "batch from an address that is not allowed; dropped");
+            warn!(peer = %from, "batch from an address that is not allowed to exchange MAVLink; dropped");
             return;
         }
         let (kind, header, frames) = match wire::decode(content) {
@@ -260,6 +260,7 @@ impl State {
                 late = p.reorder.stats.late,
                 stale = p.reorder.stats.stale,
                 repeated = p.reorder.stats.repeated,
+                restarts = p.reorder.stats.restarts,
                 "peer stats"
             );
         }
@@ -285,14 +286,18 @@ pub async fn run(config: Config) -> Result<()> {
     info!(address = %engine.address, "this bridge's address");
 
     let allowed: HashSet<String> = config.allowed_addresses().into_iter().collect();
+    let relay: HashSet<String> = config.relay_addresses().into_iter().collect();
     let admission = Admission {
         allow: allowed.clone(),
+        relay: relay.clone(),
         any: config.mesh.allow_any_peer,
     };
     if admission.any {
         warn!("mesh.allow_any_peer is on: any device that reaches this bridge can exchange MAVLink with it");
+    } else if allowed.is_empty() && relay.is_empty() {
+        warn!("no peers are allowed (mesh.allow, mesh.relay_allow and mesh.peers[].address are empty): nothing will cross the mesh");
     } else if allowed.is_empty() {
-        warn!("no peers are allowed (mesh.allow and mesh.peers[].address are empty): nothing will cross the mesh");
+        info!(relayed = relay.len(), "relay only: this bridge holds streams for the SDK to forward through and exchanges no MAVLink");
     }
 
     let (link_tx, mut link_rx) = mpsc::unbounded_channel();
@@ -328,6 +333,20 @@ pub async fn run(config: Config) -> Result<()> {
         endpoint::spawn(e.clone(), i, ctx.clone());
     }
 
+    let session_file = config
+        .node
+        .data_dir
+        .join(format!("session-{}", config.node.name));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let (session, err) = next_session(&session_file, now_ms);
+    if let Some(e) = err {
+        warn!(file = %session_file.display(), error = %e, "cannot save the session id; if this bridge restarts with its clock set back, peers take a few seconds longer to accept its telemetry");
+    }
+    debug!(session, "session id");
+
     let t = &config.traffic;
     let now = Instant::now();
     let mut state = State {
@@ -346,10 +365,7 @@ pub async fn run(config: Config) -> Result<()> {
         nolink: t.telemetry_without_direct_link,
         command_ttl_ms: t.command_ttl_ms,
         telemetry_ttl_ms: t.telemetry_ttl_ms,
-        session: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0),
+        session,
         reorder_hold: Duration::from_millis(t.reorder_hold_ms),
         counters: Counters::default(),
     };
@@ -406,8 +422,15 @@ pub async fn run(config: Config) -> Result<()> {
             Some(link) = link_rx.recv() => {
                 let now = Instant::now();
                 match link {
-                    LinkEvent::Up(p) => state.peer(&p, now).linked = true,
-                    LinkEvent::Down(p) => state.peer(&p, now).linked = false,
+                    // Only MAVLink peers are tracked; a relay's stream is
+                    // the SDK's business.
+                    LinkEvent::Up(p) if state.admission.admits(&p) => state.peer(&p, now).linked = true,
+                    LinkEvent::Down(p) => {
+                        if let Some(peer) = state.peers.get_mut(&p) {
+                            peer.linked = false;
+                        }
+                    }
+                    LinkEvent::Up(_) => {}
                 }
             }
             _ = flush.tick() => state.flush(Instant::now(), &engine.commands),

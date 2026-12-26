@@ -59,11 +59,25 @@ jobs:
           cp "target/${{ matrix.target }}/release/op-mavlink" "dist/$name/"
           cp README.md LICENSE CHANGELOG.md "dist/$name/"
           cp -r docs examples "dist/$name/"
+          # Internal: not shipped.
+          rm "dist/$name/docs/RELEASE-CHECKLIST.md"
+          # The test scripts the quickstart uses (fake vehicle, SITL check).
+          mkdir -p "dist/$name/tests/e2e"
+          cp tests/e2e/fake_pair.py tests/e2e/sitl_check.py "dist/$name/tests/e2e/"
           cp packaging/op-mavlink.service packaging/op-mavlink.toml "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cargo deb --no-build --no-strip --target ${{ matrix.target }} --output "dist/"
           ls -l dist
           file "target/${{ matrix.target }}/release/op-mavlink"
+      - name: Check package contents
+        run: |
+          set -euo pipefail
+          tar -tzf dist/*.tar.gz | tee tar.txt
+          dpkg-deb -c dist/*.deb | tee deb.txt
+          if grep -q RELEASE-CHECKLIST tar.txt deb.txt; then echo "internal checklist shipped"; exit 1; fi
+          grep -q "tests/e2e/fake_pair.py" tar.txt
+          grep -q "usr/share/doc/op-mavlink/INTEGRATION.md" deb.txt
+          ls dist/op-mavlink_*-1_${{ matrix.deb_arch }}.deb
       - name: Install and run the amd64 package
         if: matrix.deb_arch == 'amd64'
         run: |
@@ -82,6 +96,23 @@ jobs:
           sudo journalctl -u op-mavlink --no-pager | tail -n 20
           sudo journalctl -u op-mavlink --no-pager | grep -q "engine started"
           sudo systemctl stop op-mavlink
+      - name: Install the arm package in an emulated Debian
+        if: matrix.deb_arch != 'amd64'
+        run: |
+          set -euo pipefail
+          docker run --privileged --rm tonistiigi/binfmt --install arm64,arm >/dev/null
+          platform=linux/arm64; [ "${{ matrix.deb_arch }}" = armhf ] && platform=linux/arm/v7
+          docker run --rm --platform "$platform" -v "$PWD/dist:/dist:ro" debian:bookworm bash -euxc '
+            apt-get update -qq
+            apt-get install -y -qq /dist/op-mavlink_*_${{ matrix.deb_arch }}.deb >/dev/null
+            uname -m
+            op-mavlink --version
+            getent passwd op-mavlink
+            test "$(stat -c "%a %U" /etc/op-mavlink/store-key.env)" = "600 root"
+            set -a; . /etc/op-mavlink/store-key.env; set +a
+            op-mavlink check -c /etc/op-mavlink/op-mavlink.toml
+            dpkg -L op-mavlink | grep -q "systemd/system/op-mavlink.service"
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.short }}

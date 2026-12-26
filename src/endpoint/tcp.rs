@@ -1,4 +1,6 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,6 +51,9 @@ async fn pump(name: &str, id: u32, socket: TcpStream, ctx: &Ctx) {
     ctx.emit(LocalEvent::Closed { id }).await;
 }
 
+/// Most clients a TCP server holds at once; more are refused.
+pub const MAX_TCP_CLIENTS: usize = 16;
+
 /// Accepts clients; each is its own endpoint.
 pub async fn server(name: String, listen: SocketAddr, ctx: Ctx) {
     let listener = loop {
@@ -61,15 +66,24 @@ pub async fn server(name: String, listen: SocketAddr, ctx: Ctx) {
         }
     };
     info!(endpoint = %name, %listen, "TCP server open");
+    let open = Arc::new(AtomicUsize::new(0));
     loop {
         match listener.accept().await {
             Ok((socket, remote)) => {
+                if open.fetch_add(1, Ordering::SeqCst) >= MAX_TCP_CLIENTS {
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    warn!(endpoint = %name, %remote, max = MAX_TCP_CLIENTS, "TCP client refused: too many clients");
+                    drop(socket);
+                    continue;
+                }
                 let ctx = ctx.clone();
+                let open = Arc::clone(&open);
                 let client = format!("{name}/{remote}");
                 tokio::spawn(async move {
                     let id = ctx.id();
                     info!(endpoint = %client, "TCP client connected");
                     pump(&client, id, socket, &ctx).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
                     info!(endpoint = %client, "TCP client left");
                 });
             }

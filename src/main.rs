@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -48,6 +49,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| EnvFilter::new("info,offline_protocol=warn,openmls=warn")),
         )
         .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
     match cli.command {
@@ -77,6 +79,7 @@ fn main() -> Result<()> {
             println!("configuration OK");
             println!("endpoints: {}", c.endpoints.len());
             println!("allowed peers: {}", c.allowed_addresses().len());
+            println!("relay-only peers: {}", c.relay_addresses().len());
             println!("allow_any_peer: {}", c.mesh.allow_any_peer);
             println!("budget per peer: {} bytes/s", c.traffic.max_bytes_per_sec);
             println!("default telemetry rate: {} Hz", p.default_rate_hz);

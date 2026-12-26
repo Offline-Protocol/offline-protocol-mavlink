@@ -44,7 +44,7 @@ def save_stats(path, stats):
     os.replace(tmp, path)
 
 
-def vehicle(url, stop, signing, stats, stats_path=None):
+def vehicle(url, stop, signing, stats, stats_path=None, ticks=False):
     if url.startswith("/"):
         m = mavutil.mavlink_connection(url, baud=57600, source_system=1, source_component=1)
     else:
@@ -53,6 +53,8 @@ def vehicle(url, stop, signing, stats, stats_path=None):
         m.setup_signing(KEY, sign_outgoing=True)
     last_hb = 0.0
     last_saved = 0.0
+    last_tick = 0.0
+    tick = 0
     n = 0
     while not stop.is_set():
         now = time.time()
@@ -69,6 +71,13 @@ def vehicle(url, stop, signing, stats, stats_path=None):
             m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_QUADROTOR,
                                  mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 0)
             last_hb = now
+        if ticks and now - last_tick >= 1.0:
+            # A numbered STATUSTEXT (reliable class) every second, so a
+            # ground station can tell which ones went missing or came twice.
+            m.mav.statustext_send(mavutil.mavlink.MAV_SEVERITY_INFO, ("tick %06d" % tick).encode())
+            stats["ticks_sent"] = tick + 1
+            tick += 1
+            last_tick = now
         m.mav.attitude_send(int(now * 1000) & 0xFFFFFFFF, 0.1, 0.2, 0.3, 0, 0, 0)
         n += 1
         while True:
@@ -98,6 +107,8 @@ def main():
     ap.add_argument("--timeout", type=float, default=90)
     ap.add_argument("--role", choices=["both", "vehicle", "gcs", "listener"], default="both")
     ap.add_argument("--stats", help="vehicle role: write counters here on exit")
+    ap.add_argument("--ticks", action="store_true",
+                    help="vehicle role: send STATUSTEXT 'tick N' once a second")
     args = ap.parse_args()
 
     stop = threading.Event()
@@ -105,7 +116,7 @@ def main():
     if args.role == "vehicle":
         signal.signal(signal.SIGTERM, lambda *a: stop.set())
         try:
-            vehicle(args.vehicle, stop, args.signing, stats, args.stats)
+            vehicle(args.vehicle, stop, args.signing, stats, args.stats, args.ticks)
         except KeyboardInterrupt:
             pass
         log("vehicle stats: %s" % stats)
@@ -175,19 +186,26 @@ def main():
         fail("no HEARTBEAT from the vehicle")
     log("HEARTBEAT from sysid 1 after %.1fs" % (time.time() - t0))
 
-    # 2. Telemetry arrives, rate limited (vehicle sends ATTITUDE at 50 Hz).
+    # 2. Telemetry arrives, rate limited (vehicle sends ATTITUDE at 50 Hz,
+    # the bridge's default limit is 2 Hz). The first 3 s are skipped: right
+    # after the link comes up, telemetry the SDK held for the last few
+    # seconds can arrive in one burst.
+    settle = time.time() + 3
+    while time.time() < settle:
+        g.recv_match(blocking=True, timeout=0.2)
     n = 0
+    window = 6.0
     t1 = time.time()
-    while time.time() - t1 < 5:
+    while time.time() - t1 < window:
         msg = g.recv_match(type="ATTITUDE", blocking=True, timeout=1)
         if msg and msg.get_srcSystem() == 1:
             n += 1
-    rate = n / 5.0
-    log("ATTITUDE received at %.1f Hz (vehicle sends 50 Hz, default limit 2 Hz)" % rate)
+    rate = n / window
+    log("ATTITUDE received at %.2f Hz over %.0f s (vehicle sends 50 Hz, limit 2 Hz)" % (rate, window))
     if n == 0:
         fail("no ATTITUDE")
-    if rate > 4.0:
-        fail("ATTITUDE was not rate limited: %.1f Hz" % rate)
+    if rate > 3.0:
+        fail("ATTITUDE was not rate limited: %.2f Hz (limit 2 Hz, test allows up to 3)" % rate)
 
     # 3. COMMAND_LONG round trip.
     ack = None

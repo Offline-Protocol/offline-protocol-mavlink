@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! kind      u8      1 = reliable, 2 = latest
-//! session   u64 BE  sender's start time in ms; a new value means it restarted
+//! session   u64 BE  sender's run id; a higher value means it restarted
+//!                   (see crate::reorder::next_session)
 //! batch     u64 BE  per-peer batch counter, every batch
 //! reliable  u64 BE  reliable batches: this batch's index among reliable
 //!                   batches; latest batches: how many reliable batches were
@@ -35,7 +36,7 @@ pub enum Kind {
 /// Ordering counters carried by every batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Header {
-    /// Sender start time in milliseconds since the Unix epoch.
+    /// Sender run id, higher for each run (see [`crate::reorder::next_session`]).
     pub session: u64,
     /// Per-peer batch counter.
     pub batch: u64,
