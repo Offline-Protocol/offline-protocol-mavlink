@@ -13,6 +13,21 @@ export PATH="$(dirname "$BIN"):$PATH"
 pids=()
 trap 'for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done' EXIT
 
+# The configuration files below must match the README's quickstart: every
+# TOML block there (with the placeholder addresses) has to appear here.
+"$PY" - "$HERE/../../README.md" "$HERE/quickstart.sh" <<'PYCHK'
+import re, sys
+readme, script = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+qs = readme.split("## Quickstart", 1)[1].split("\n## ", 1)[0]
+blocks = re.findall(r"```toml\n(.*?)```", qs, re.S)
+assert len(blocks) >= 4, "expected 4 TOML blocks in the README quickstart, found %d" % len(blocks)
+for b in blocks:
+    b = re.sub(r"^# \S+\.toml\n", "", b)
+    b = b.replace('"off1...GROUND"', '"$GROUND"').replace('"off1...AIR"', '"$AIR"')
+    assert b in script, "README quickstart block not in tests/e2e/quickstart.sh:\n" + b
+print("quickstart: the %d configuration blocks match the README" % len(blocks))
+PYCHK
+
 # Step 3
 export OFFLINE_PROTOCOL_STORE_KEY="$(op-mavlink keygen)"
 

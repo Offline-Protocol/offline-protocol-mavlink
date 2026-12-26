@@ -2,7 +2,9 @@
 # middle of a convoy, that lets the SDK forward between two other bridges
 # that cannot reach each other. It has no MAVLink of its own: no endpoint,
 # and it neither sends MAVLink to the end bridges nor accepts any from them.
-# It passes on their encrypted messages and cannot read them.
+# The SDK forwards their messages, which it encrypts end to end between the
+# two ends (the SDK's design; this repo's tests check only that the relay
+# bridge receives no MAVLink).
 #
 # Each end bridge dials this one as a stream-only peer
 #   [[mesh.peers]]
