@@ -201,14 +201,20 @@ On the receiving side, per peer:
   telemetry (3 batches or more) for `max(5 s, 2 * reorder_hold_ms)` and
   nothing from the current session was delivered meanwhile, the receiver
   takes it as the sender's new run and starts from it. Commands from it are
-  delivered during the wait; telemetry resumes after it. A single straggler
+  delivered during the wait; telemetry resumes after it. Commands delivered
+  during the wait are remembered, so a copy the SDK hands over again after
+  the switch is not delivered a second time. A single straggler
   from an old run never takes over, and a run that was taken over cannot
   take back control with its own late batches.
 
 The `restarts` counter in `peer stats` counts both cases. CI tests a
 restart with the clock set back two minutes with and without the session
 file, a normal restart, and a receiver restart while the vehicle keeps
-sending (`tests/e2e/restart.sh`).
+sending (`tests/e2e/restart.sh`). A randomised unit test
+(`tests/reorder_sim.rs`) runs 600 simulated links that delay, reorder,
+duplicate and drop batches, with restarts whose id goes up or down, and
+checks that no reliable batch is delivered twice, that every one that
+arrives is delivered, and that telemetry is back within that time.
 
 ### Clocks
 

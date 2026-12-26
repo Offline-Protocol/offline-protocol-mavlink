@@ -29,6 +29,10 @@ ignores 0.1.1's (the batch layout gained the sender's clock).
   batch, estimate each peer's clock offset, add a peer's lead to the expiry
   they stamp, and warn when clocks differ by 2 s or more (`clock_ahead_ms`
   in `peer stats`).
+- After a restart with a lower session id was recognised, a command from
+  the new run that had already been delivered during the wait could be
+  delivered again if the SDK handed it over twice. Found by a new
+  randomised test of the ordering code.
 - A reliable batch the SDK dropped, with no later one after it, held back
   all telemetry for good. Such a gap is now given up on after
   `reorder_hold_ms`.
@@ -66,6 +70,11 @@ ignores 0.1.1's (the batch layout gained the sender's clock).
   clock two minutes back, with and without its session file, and with the
   real clock; the ground bridge is stopped for 8 s. Telemetry, commands,
   acknowledgements and numbered STATUSTEXT are checked after each.
+- Randomised unit test of the ordering code (`tests/reorder_sim.rs`): 600
+  simulated links with delay, reordering, duplicates, loss and sender
+  restarts.
+- Unit test that a TCP server endpoint refuses clients beyond 16 and
+  accepts a new one when a client leaves.
 - The relay job asserts the relay receives no MAVLink.
 - The README quickstart runs in CI as written (Linux and macOS).
 - ATTITUDE rate measured after a settle period, limit 3 Hz (was 4 Hz).

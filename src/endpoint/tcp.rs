@@ -123,3 +123,66 @@ pub async fn client(name: String, remote: String, ctx: Ctx) {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::UnknownPolicy;
+
+    async fn next_open_or_closed(rx: &mut mpsc::Receiver<LocalEvent>) -> Option<bool> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(LocalEvent::Open { .. })) => return Some(true),
+                Ok(Some(LocalEvent::Closed { .. })) => return Some(false),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    async fn is_closed_by_server(s: &mut TcpStream) -> bool {
+        let mut b = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn the_server_holds_at_most_max_clients() {
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(1024);
+        tokio::spawn(server(
+            "t".into(),
+            listen,
+            Ctx::new(tx, UnknownPolicy::Forward),
+        ));
+        let connect = || async {
+            for _ in 0..50 {
+                if let Ok(s) = TcpStream::connect(listen).await {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("server never listened");
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_TCP_CLIENTS {
+            held.push(connect().await);
+            assert_eq!(next_open_or_closed(&mut rx).await, Some(true));
+        }
+        // One more is refused: closed by the server, never opened.
+        let mut extra = connect().await;
+        assert!(is_closed_by_server(&mut extra).await);
+        assert_eq!(next_open_or_closed(&mut rx).await, None);
+        // When a client leaves, a new one is accepted.
+        drop(held.pop());
+        assert_eq!(next_open_or_closed(&mut rx).await, Some(false));
+        let mut again = connect().await;
+        assert_eq!(next_open_or_closed(&mut rx).await, Some(true));
+        assert!(!is_closed_by_server(&mut again).await);
+    }
+}

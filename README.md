@@ -390,10 +390,14 @@ on `main`:
   on the receiving side (early, late, lost and overtaken batches; a lost
   batch seen only through telemetry; sender restarts with a higher, lower
   or lost session id; old batches after a restart; commands stored while
-  the receiver restarted), session ids across restarts with the clock set
+  the receiver restarted; a randomised run of 600 simulated links that
+  delay, reorder, duplicate and drop batches, with sender restarts, checking
+  that no reliable batch is delivered twice and every one that arrives is
+  delivered), session ids across restarts with the clock set
   back, the peer clock estimate, the batch codec (both wire versions),
   configuration parsing and validation (relay-only peers, a relay with no
-  endpoint), the bounded UDP and TCP client tables, the stream rule of one
+  endpoint), the bounded UDP client table, the TCP server's client limit
+  (refuses the 17th, accepts again when one leaves), the stream rule of one
   stream per address, and the allow list. Then two runs on one machine
   with no namespaces: a loopback run (two bridges, a pymavlink vehicle and
   ground station, MAVLink 2 signing on), and **the README quickstart as

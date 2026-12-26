@@ -193,6 +193,15 @@ struct Retired {
 }
 
 impl Retired {
+    /// Whether reliable batch `r` is known not to have been delivered.
+    fn undelivered(&self, r: u64) -> bool {
+        if r < self.next_reliable {
+            self.skipped.contains(&r)
+        } else {
+            !self.beyond.contains(&r)
+        }
+    }
+
     /// Whether reliable batch `r` should be delivered (it has not been yet).
     fn take(&mut self, r: u64) -> bool {
         if r < self.next_reliable {
@@ -289,9 +298,24 @@ impl Reorder {
 
     fn restart(&mut self, h: Header, out: &mut Vec<Vec<Vec<u8>>>) {
         self.stats.restarts += 1;
-        self.retired.retain(|r| r.id != h.session);
+        // Reliable batches of the new session may already have been
+        // delivered (as late ones) while it was not the current session.
+        let prior = self
+            .retired
+            .iter()
+            .position(|r| r.id == h.session)
+            .and_then(|p| self.retired.remove(p));
         self.retire(out);
         self.begin(h);
+        if let (Some(r), Some(c)) = (prior, self.cur.as_mut()) {
+            let past = r.beyond.last().map_or(0, |b| b + 1);
+            c.next_reliable = c.next_reliable.max(r.next_reliable).max(past);
+            c.promised = c.promised.max(c.next_reliable);
+            c.skipped = before(c.next_reliable)
+                .into_iter()
+                .filter(|i| r.undelivered(*i))
+                .collect();
+        }
     }
 
     /// Notes a batch from a session that is not the current one; returns
@@ -748,6 +772,37 @@ mod tests {
         let t2 = t1 + Duration::from_secs(11);
         assert!(rx.accept(Kind::Reliable, b, f(2), t2).is_empty());
         assert_eq!(tags(rx.accept(Kind::Reliable, a, f(1), t2)), vec![1, 2]);
+    }
+
+    #[test]
+    fn commands_delivered_before_a_backwards_restart_is_seen_are_not_repeated() {
+        // The new run (lower id) sends commands while the receiver is still
+        // on the old run: they are delivered as late ones. After the
+        // receiver moves to the new run, copies the SDK hands over again
+        // are not delivered a second time, and one that never arrived is
+        // still delivered once.
+        let t0 = Instant::now();
+        let mut rx = Reorder::new(HOLD);
+        let mut first_run = Sequencer::new(2_000_000);
+        telemetry_for(&mut rx, &mut first_run, t0, 20);
+        let mut second_run = Sequencer::new(1_000_000);
+        let t1 = t0 + Duration::from_secs(5);
+        let a = second_run.stamp(Kind::Reliable);
+        let missing = second_run.stamp(Kind::Reliable);
+        let c = second_run.stamp(Kind::Reliable);
+        assert_eq!(tags(rx.accept(Kind::Reliable, a, f(1), t1)), vec![1]);
+        assert_eq!(tags(rx.accept(Kind::Reliable, c, f(3), t1)), vec![3]);
+        telemetry_for(&mut rx, &mut second_run, t1, 200);
+        assert_eq!(rx.session(), Some(1_000_000));
+        let t2 = t1 + Duration::from_secs(11);
+        assert!(rx.accept(Kind::Reliable, a, f(1), t2).is_empty());
+        assert!(rx.accept(Kind::Reliable, c, f(3), t2).is_empty());
+        assert_eq!(tags(rx.accept(Kind::Reliable, missing, f(2), t2)), vec![2]);
+        assert!(rx.accept(Kind::Reliable, missing, f(2), t2).is_empty());
+        // The next one is in order, and telemetry keeps flowing.
+        let d = second_run.stamp(Kind::Reliable);
+        assert_eq!(tags(rx.accept(Kind::Reliable, d, f(4), t2)), vec![4]);
+        assert_eq!(telemetry_for(&mut rx, &mut second_run, t2, 5).0, 5);
     }
 
     #[test]
