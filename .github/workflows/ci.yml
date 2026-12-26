@@ -44,11 +44,11 @@ jobs:
           tests/e2e/loopback.sh target/debug/op-mavlink .venv/bin/python
 
   msrv:
-    name: minimum Rust version (1.87)
+    name: minimum Rust version (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.87
+      - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets
 

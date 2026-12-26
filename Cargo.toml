@@ -2,7 +2,7 @@
 name = "offline-protocol-mavlink"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "AGPL-3.0-only"
 description = "Carry MAVLink between drones and ground stations over the Offline Protocol mesh"
 repository = "https://github.com/Offline-Protocol/offline-protocol-mavlink"
@@ -48,3 +48,23 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 4
 strip = "symbols"
+
+[package.metadata.deb]
+name = "op-mavlink"
+maintainer = "Offline Protocol, Inc."
+copyright = "2026, Offline Protocol, Inc."
+license-file = ["LICENSE", "0"]
+extended-description = "A bridge that carries MAVLink between vehicles and ground stations over the Offline Protocol mesh."
+section = "net"
+priority = "optional"
+depends = "$auto, adduser"
+maintainer-scripts = "packaging/debian/"
+conf-files = ["/etc/op-mavlink/op-mavlink.toml"]
+systemd-units = { unit-name = "op-mavlink", unit-scripts = "packaging/", enable = false, start = false }
+assets = [
+  ["target/release/op-mavlink", "usr/bin/", "755"],
+  ["packaging/op-mavlink.toml", "etc/op-mavlink/op-mavlink.toml", "644"],
+  ["README.md", "usr/share/doc/op-mavlink/README.md", "644"],
+  ["docs/*.md", "usr/share/doc/op-mavlink/", "644"],
+  ["examples/*.toml", "usr/share/doc/op-mavlink/examples/", "644"],
+]

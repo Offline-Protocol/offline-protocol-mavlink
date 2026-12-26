@@ -25,10 +25,12 @@ ME="$(id -un)"
 mkdir -p "$WORK"
 echo "work dir: $WORK"
 
-# A throwaway store key for this run only.
-export OFFLINE_PROTOCOL_STORE_KEY="$("$BIN" keygen)"
+# A throwaway store key for this run only, in a file the configs name.
+( umask 077; "$BIN" keygen > "$WORK/store.key" )
 
-in_ns() { local ns="$1"; shift; sudo -E ip netns exec "$ns" sudo -E -u "$ME" "$@"; }
+# Run as this user inside a namespace. PATH is passed explicitly because
+# sudo resets the environment.
+in_ns() { local ns="$1"; shift; sudo ip netns exec "$ns" sudo -u "$ME" env "PATH=$PATH" "$@"; }
 
 cleanup() {
   set +e
@@ -50,6 +52,7 @@ write_config() { # name data endpoint-block mesh-block
 [node]
 name = "$1"
 data_dir = "$WORK/$1-data"
+store_key_file = "$WORK/store.key"
 
 $2
 

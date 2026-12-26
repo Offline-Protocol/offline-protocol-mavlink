@@ -1,0 +1,35 @@
+# /etc/op-mavlink/op-mavlink.toml
+#
+# Starting point installed by the package. It runs, but carries nothing over
+# the mesh until you add a peer. See docs/CONFIGURATION.md and the examples
+# in /usr/share/doc/op-mavlink/examples/.
+#
+# 1. Print this machine's address:   sudo -u op-mavlink op-mavlink identity -c /etc/op-mavlink/op-mavlink.toml
+#    (run it with the service stopped, and with the store key from
+#    /etc/op-mavlink/store-key.env exported)
+# 2. Put the other bridge's address and host under [[mesh.peers]].
+# 3. Add your flight controller or ground station endpoint.
+# 4. sudo systemctl restart op-mavlink
+
+[node]
+name = "bridge"
+data_dir = "/var/lib/op-mavlink"
+
+[mesh]
+listen = "0.0.0.0:14600"
+# [[mesh.peers]]
+# host = "10.42.0.1:14600"
+# address = "off1..."
+
+# Tools on this machine can connect here (MAVProxy: --master=udpout:127.0.0.1:14560).
+[[endpoint]]
+name = "local"
+type = "udp-server"
+listen = "127.0.0.1:14560"
+
+# Flight controller on a UART:
+# [[endpoint]]
+# name = "flight-controller"
+# type = "serial"
+# device = "/dev/ttyAMA0"
+# baud = 921600
