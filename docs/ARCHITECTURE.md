@@ -99,7 +99,14 @@ Every `flush_interval_ms` (50 ms), each peer's queue is polled:
 3. Drop latest values older than `telemetry_max_age_ms`.
 4. If budget remains, take latest values whose rate interval has passed,
    the one that has waited longest first, until the budget runs out.
-5. Put what was taken back in arrival order and cut it into batches at
+5. A latest value that a reliable frame from the same sender has overtaken
+   (it arrived first but is still waiting) is never sent after that frame,
+   because a signing receiver would reject it as older. A HEARTBEAT whose
+   interval has passed goes just ahead of the reliable frame, budget or
+   not, so ground stations keep seeing the vehicle during long parameter or
+   mission transfers. Any other overtaken value is dropped (`overtaken`) and
+   the next value replaces it.
+6. Put what was taken back in arrival order and cut it into batches at
    every change of class (and at `max_batch_bytes`). Frames from one sender
    therefore leave in the order they arrived, which MAVLink 2 signing needs:
    a receiver rejects a signed frame whose timestamp is not newer than the
