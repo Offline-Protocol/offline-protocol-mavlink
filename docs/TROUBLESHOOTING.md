@@ -112,6 +112,35 @@ Look for `peer stream up` on both sides.
 - **A `udp-server` client stops receiving when many tools are attached.**
   A UDP server sends to at most 32 addresses; the least recently heard one
   is dropped when a new one sends. Use a second endpoint.
+- **Frames missing right after the ground bridge restarts, on a
+  `udp-server` endpoint.** A restarted UDP server knows no clients until
+  they send again (MAVProxy and pymavlink send a heartbeat once a second).
+  Commands and status text the SDK held during the restart can arrive in
+  that second and go nowhere. A `udp-client` endpoint toward a ground
+  station that listens (QGroundControl, Mission Planner, `udpin:`) has no
+  such gap.
+
+## Clocks
+
+**`this peer's clock differs from ours`** (warn, with `ahead_ms`). The two
+machines' clocks are at least 2 s apart. The bridge allows for it when it
+stamps message expiry, so commands and acknowledgements still go, but:
+
+- right after a bridge starts, before it has heard from the peer, a few
+  reliable messages can be dropped by a peer whose clock is ahead;
+- with a large difference, a sender keeps resending undeliverable messages
+  for longer;
+- logs on the two machines are hard to line up.
+
+Sync the clocks: see [INTEGRATION.md, "Keeping clocks in sync"](INTEGRATION.md#keeping-clocks-in-sync).
+`clock_ahead_ms` in `peer stats` shows the current estimate (`unknown`
+until the peer has sent something).
+
+**Commands or acknowledgements vanish in one direction only, and the SDK
+logs `message failed reason=Message expired`.** Usually a clock that is far
+off on one side and a peer that has not been heard from yet. Check
+`clock_ahead_ms`; if it is `unknown`, the peer has sent nothing this bridge
+could measure.
 
 ## Relays
 
@@ -176,7 +205,8 @@ The `stats` line (every `stats_interval_s` seconds and at shutdown):
 | `refused` (relay case) | Also counts batches from a relay-only peer, which are never accepted |
 
 The `peer stats` line, per peer: `linked` (a direct stream is up),
-`reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
+`clock_ahead_ms` (how far the peer's clock is ahead of this one, negative
+if behind), `reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
 `expired`, `overtaken` (signed telemetry dropped because a newer frame from the same
 sender went first), `frames_out`, `bytes_out`, and on the receiving side `held`
 (reliable batches that arrived early and waited), `skipped` (gaps given up

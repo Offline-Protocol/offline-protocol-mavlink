@@ -139,3 +139,39 @@ every batch and reorders and deduplicates on the receiving side
 **Ask.** An opt-in ordered, exactly-once delivery mode per peer (or per
 conversation), with a bounded hold time, so hosts do not each build their
 own sequencing.
+
+## 11. An expiry that does not depend on the two clocks agreeing
+
+**Need.** Commands must not be acted on late, and must still arrive when the
+vehicle's companion computer has the wrong time. A Raspberry Pi has no
+real-time clock; offline it gets no network time, and after a power cycle
+its clock can be minutes or days behind.
+
+**Today.** `SendMessageOptions::expires_at_ms` is a wall-clock time from the
+sender's clock, and the recipient drops a frame that arrives after it by its
+own clock, with no allowance for skew. The sender also stops resending at
+that time by its own clock. In CI, a vehicle bridge with its clock two
+minutes behind had every acknowledgement and STATUSTEXT dropped on arrival
+at the ground bridge. The bridge now carries its wall clock on every batch,
+estimates how far ahead each peer's clock is, and adds that to the expiry it
+stamps (`src/clock.rs`). That works, but the sender then keeps resending for
+the extra time, and before the first batch from a peer has arrived there is
+no estimate.
+
+**Ask.** A relative lifetime (for example `ttl_ms`, counted from when each
+holder received the message, as IP's TTL or the custody hold are), or an
+SDK-level clock offset estimate per neighbour used when checking
+`expires_at_ms`.
+
+## 12. Knowing a restarted peer from a delayed one
+
+**Need.** Telling a peer's new run from its old messages still in flight.
+
+**Today.** Nothing in `MessageReceived` says which run of the sender a
+message comes from. The bridge stamps its own session id, persisted in
+`data_dir` so it goes up even when the clock goes back, and recovers if
+that file is lost (`src/reorder.rs`).
+
+**Ask.** A sender run id (or a persisted, monotonic per-sender counter) on
+received messages.
+

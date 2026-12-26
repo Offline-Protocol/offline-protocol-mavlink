@@ -137,13 +137,19 @@ start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"
 "$PY" "$HERE/restart_check.py" wait-hb --events "$EV" --after "$(tail -1 "$WORK/phases.txt" | cut -d' ' -f2)" --timeout 40 || true
 sleep 15
 
-for n in air ground; do
-  if grep -q "peer's clock differs" "$WORK/bridge-$n.log"; then
-    echo "$n bridge noticed the clock difference: $(grep "peer's clock differs" "$WORK/bridge-$n.log" | tail -1 | grep -o 'ahead_ms=[-0-9]*')"
-  else
-    echo "FAIL: the $n bridge never warned about the two-minute clock difference"; clockfail=1
-  fi
-done
+# The air bridge (two minutes behind) must see the ground ahead by about
+# 120 s, the ground bridge the air behind by as much, and neither may warn
+# about anything else (the clocks agree within a second otherwise).
+check_clock() { # bridge min max
+  local vals; vals="$(grep "peer's clock differs" "$WORK/bridge-$1.log" | grep -o 'ahead_ms=[-0-9]*' | cut -d= -f2 | tr '\n' ' ')"
+  echo "$1 bridge clock warnings (ahead_ms): ${vals:-none}"
+  [ -n "$vals" ] || { echo "FAIL: the $1 bridge never warned about the two-minute clock difference"; clockfail=1; return; }
+  for v in $vals; do
+    if [ "$v" -lt "$2" ] || [ "$v" -gt "$3" ]; then echo "FAIL: $1 bridge warned ahead_ms=$v, expected $2 to $3"; clockfail=1; fi
+  done
+}
+check_clock air 110000 130000
+check_clock ground -130000 -110000
 sudo pkill -TERM -f "restart_check.py record" || true
 sudo pkill -TERM -f "fake_pair.py --role vehicle" || true
 sleep 2

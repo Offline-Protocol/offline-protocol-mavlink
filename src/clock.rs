@@ -30,6 +30,12 @@ pub const MAX_AHEAD_MS: u64 = 24 * 3600 * 1000;
 /// Offsets smaller than this are not worth a warning.
 pub const WARN_MS: i64 = 2_000;
 
+/// How long after the first sample from a peer's run the estimate is
+/// trusted enough to warn about. Right after a restart the first batches are
+/// often ones the SDK held, which make the peer look further behind than it
+/// is.
+pub const SETTLE: Duration = Duration::from_secs(5);
+
 /// Per-peer clock estimate.
 #[derive(Debug, Default)]
 pub struct PeerClock {
@@ -38,6 +44,7 @@ pub struct PeerClock {
     /// The estimate when the samples ran out, kept until new ones arrive.
     last: Option<i64>,
     session: Option<u64>,
+    since: Option<Instant>,
 }
 
 impl PeerClock {
@@ -52,6 +59,7 @@ impl PeerClock {
             self.buckets.clear();
             self.last = None;
             self.session = Some(session);
+            self.since = Some(now);
         }
         let v = peer_sent_ms as i64 - my_now_ms as i64;
         match self.buckets.back_mut() {
@@ -82,6 +90,12 @@ impl PeerClock {
         self.buckets.iter().map(|(_, v)| *v).max().or(self.last)
     }
 
+    /// Whether samples have been arriving from the peer's current run for
+    /// at least [`SETTLE`].
+    pub fn settled(&self, now: Instant) -> bool {
+        self.since.is_some_and(|t| now.duration_since(t) >= SETTLE)
+    }
+
     /// What to add to an expiry for this peer: its lead, if it is ahead.
     pub fn expiry_allowance_ms(&mut self, now: Instant) -> u64 {
         self.ahead_ms(now)
@@ -98,6 +112,7 @@ mod tests {
         let t0 = Instant::now();
         let mut c = PeerClock::default();
         assert_eq!(c.ahead_ms(t0), None);
+        assert!(!c.settled(t0));
         assert_eq!(c.expiry_allowance_ms(t0), 0);
         // Peer 120 s ahead; batches take 5 to 50 ms.
         for (i, delay) in [50u64, 5, 20, 3000, 10].iter().enumerate() {
@@ -110,6 +125,8 @@ mod tests {
             );
         }
         assert_eq!(c.ahead_ms(t0 + Duration::from_secs(5)), Some(120_000 - 5));
+        assert!(!c.settled(t0 + Duration::from_secs(4)));
+        assert!(c.settled(t0 + SETTLE));
         assert_eq!(
             c.expiry_allowance_ms(t0 + Duration::from_secs(5)),
             120_000 - 5

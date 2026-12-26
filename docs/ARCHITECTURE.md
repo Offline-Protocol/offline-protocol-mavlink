@@ -118,11 +118,16 @@ Each batch becomes one SDK message, `opmav1:` plus base64 of a kind byte,
 three ordering counters and length-prefixed frames (the layout is in
 `src/wire.rs`). The counters are the sender's session id (one per run of
 the bridge, see "Restarts" below), a per-peer batch counter and a per-peer
-reliable index; the receiver uses them to restore send order (below).
+reliable index; the receiver uses them to restore send order (below). The
+header also carries the sender's wall clock, used to allow for clock
+differences in message expiry (see "Clocks" below). This is version 2 of
+the layout (`opmav2:`); 0.1.1 still reads 0.1.0's `opmav1:`, but 0.1.0
+ignores version 2, so upgrade every bridge of a deployment together.
 
 - **Reliable batch**: `send_message_with` at critical priority when it
   holds a command-family frame, high priority otherwise, with
-  `expires_at_ms = now + command_ttl_ms`. The SDK acknowledges and retries
+  `expires_at_ms = now + command_ttl_ms` (plus the peer's clock lead, see
+  "Clocks"). The SDK acknowledges and retries
   it, keeps it across a broken stream (store-and-forward), and drops it when
   it expires.
 - **Latest batch**: `send_message_with` with `ephemeral: true`, which the
@@ -204,6 +209,43 @@ The `restarts` counter in `peer stats` counts both cases. CI tests a
 restart with the clock set back two minutes with and without the session
 file, a normal restart, and a receiver restart while the vehicle keeps
 sending (`tests/e2e/restart.sh`).
+
+### Clocks
+
+The SDK writes a message's expiry on the frame as a time from the sender's
+clock, and the receiving SDK drops a frame that arrives after that time by
+its own clock, with no allowance for skew. If the receiver's clock is ahead
+of the sender's by more than the expiry, every reliable message from that
+sender is dropped on arrival, commands and acknowledgements included. A
+companion computer without a real-time clock or network time is exactly
+that case after a power cycle.
+
+A receiver whose clock is behind does no harm: it keeps the message a bit
+longer, and the sender stops resending at the expiry by its own clock. So
+each bridge estimates how far ahead each peer's clock is and adds that to
+the expiry it stamps:
+
+- Every batch carries the sender's wall clock. For each batch from a peer's
+  current run, `sent - now` is the peer's lead minus the time the batch
+  took, so the largest value over the last 60 s is the estimate (a delayed
+  or stored batch only gives a smaller one). A peer restart starts the
+  estimate over.
+- When sending to that peer, a positive lead (capped at 24 h) is added to
+  `command_ttl_ms` and `telemetry_ttl_ms` before stamping. The receiver then
+  drops the message once it is older than the expiry by its own clock, as
+  intended. The cost is that the sender's SDK may keep resending it for the
+  extra time, toward a peer that will drop it.
+- Until the first batch from a peer arrives there is no estimate, so the
+  first few reliable messages after a start can still be dropped if the
+  peer's clock is ahead.
+- When the clocks differ by 2 s or more, both bridges log a warning with
+  the measured offset (`ahead_ms`), and `peer stats` shows `clock_ahead_ms`.
+
+CI runs the vehicle bridge with its clock two minutes behind and checks
+that commands, acknowledgements and STATUSTEXT flow both ways and that both
+bridges warn (`tests/e2e/restart.sh`). MAVLink 2 signing timestamps come
+from the autopilot and ground station, not from the bridge, and are not
+affected.
 
 ## Relays
 
@@ -307,7 +349,8 @@ Counters are logged every `stats_interval_s` and at shutdown.
 | Slow link | The byte budget holds telemetry back; commands still go. If the budget is set above what the link carries, frames queue in the SDK and TCP and latency grows; lower the budget. |
 | Malformed or foreign batch | Dropped and counted (`malformed`). |
 | Bridge restart (either side) | Identity and SDK delivery state persist in `data_dir`, so the address and MLS session survive. The other bridge sees the new session id and starts ordering again (see "Restarts"); telemetry is back within a few seconds in CI. Commands the SDK stored for a restarting receiver are delivered after it comes back, if they have not expired. Routes are relearned from traffic within a second or two. |
-| Clock set back on restart | Covered by the session file. If that file is lost too, telemetry from the restarted bridge is accepted after `max(5 s, 2 * reorder_hold_ms)`; commands go through meanwhile. |
+| Clock set back on restart | The session file keeps restarts recognised. If that file is lost too, telemetry from the restarted bridge is accepted after `max(5 s, 2 * reorder_hold_ms)`; commands go through meanwhile. The clock difference itself is allowed for in message expiry (see "Clocks"). |
+| A reliable batch is lost for good (the SDK dropped it) | Telemetry sent after it is held back for `reorder_hold_ms` at most, then the gap is skipped, even if no later reliable batch arrives. |
 | Wrong store key | The bridge refuses to start and says so. Nothing is deleted. |
 
 ## Threads

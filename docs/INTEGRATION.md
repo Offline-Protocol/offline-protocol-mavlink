@@ -27,6 +27,37 @@ Open the port on the firewall of the listening side:
 sudo ufw allow 14600/tcp       # or the equivalent nftables/iptables rule
 ```
 
+### Keeping clocks in sync
+
+The SDK judges message expiry by the receiver's clock. op-mavlink allows
+for a difference between the two bridges' clocks (it measures it and adds
+it to the expiry it stamps), and CI tests a two-minute difference. Keeping
+the clocks in sync is still better: a bridge cannot allow for a difference
+before it has heard from the peer, and logs are easier to compare. A
+companion computer with no real-time clock (Raspberry Pi) has the wrong
+time after every power cycle until something sets it.
+
+Over the same IP link the bridges use, chrony can serve time from the
+ground station to the vehicle. On the ground station (`/etc/chrony/chrony.conf`):
+
+```text
+local stratum 8
+allow 10.42.0.0/24
+```
+
+On the companion computer:
+
+```text
+server 10.42.0.1 iburst
+makestep 1 -1
+```
+
+`makestep 1 -1` lets chrony step the clock at any time instead of slewing
+it slowly, which matters when it starts minutes off. Open UDP 123 on the
+ground station's firewall. A GPS receiver with PPS on the companion
+computer (gpsd and chrony's `refclock`) works without the ground station.
+Neither setup is tested in CI.
+
 ### Store keys
 
 With the Debian package, the key is generated at install time in

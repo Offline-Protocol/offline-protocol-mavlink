@@ -173,7 +173,8 @@ impl State {
             peer.clock
                 .sample(header.session, header.sent_ms, wall_ms(), now);
             if let Some(ahead) = peer.clock.ahead_ms(now) {
-                let worth = ahead.abs() >= WARN_MS
+                let worth = peer.clock.settled(now)
+                    && ahead.abs() >= WARN_MS
                     && peer
                         .clock_warned
                         .is_none_or(|w| (w - ahead).abs() >= WARN_MS.max(ahead.abs() / 10));

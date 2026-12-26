@@ -379,51 +379,81 @@ on `main`:
   latest-value coalescing, per-message rate limits, the byte budget
   (commands go, telemetry waits), arrival order across classes, signed
   telemetry overtaken by a newer frame from the same sender (dropped, or
-  sent ahead for HEARTBEAT), reliable queue overflow, restoring send order on the receiving side (early,
-  late, lost and overtaken batches, sender restarts), the batch codec,
-  configuration parsing and validation,
-  the stream rule of one stream per address, and the allow list. Then a
-  loopback run: two bridges on one machine, a pymavlink vehicle and ground
-  station, with MAVLink 2 signing on.
+  sent ahead for HEARTBEAT), reliable queue overflow, restoring send order
+  on the receiving side (early, late, lost and overtaken batches; a lost
+  batch seen only through telemetry; sender restarts with a higher, lower
+  or lost session id; old batches after a restart; commands stored while
+  the receiver restarted), session ids across restarts with the clock set
+  back, the peer clock estimate, the batch codec (both wire versions),
+  configuration parsing and validation (relay-only peers, a relay with no
+  endpoint), the bounded UDP and TCP client tables, the stream rule of one
+  stream per address, and the allow list. Then two runs on one machine
+  with no namespaces: a loopback run (two bridges, a pymavlink vehicle and
+  ground station, MAVLink 2 signing on), and **the README quickstart as
+  written** (`tests/e2e/quickstart.sh`: the same configuration files,
+  `identity`, `check`, `run`, the fake vehicle on TCP 5760 and the ground
+  station on UDP 14560; it checks `peer stream up` and `secure session
+  ready` in both logs).
 - **minimum Rust version (1.89)**: `cargo check`.
 - **cross build and unit tests (aarch64, armv7)**: the unit tests run under
   QEMU and the release binary builds for each target.
 - **e2e fake vehicle (udp | serial-tcp, clean | constrained link)**: two
   bridges in separate Linux network namespaces joined by one veth pair, with
   firewall rules that let only the peer-stream port cross. The run checks
-  the SITL/vehicle port is unreachable from the ground side. A pymavlink
-  vehicle and ground station check: HEARTBEAT arrives; ATTITUDE sent at
-  50 Hz arrives rate limited (at most 4 Hz); COMMAND_LONG gets a
-  COMMAND_ACK; a burst of 20 STATUSTEXT arrives complete and in order; with
-  MAVLink 2 signing on both sides, every signed frame verifies on the other
-  side and none is rejected. The `serial-tcp` variant puts the vehicle on a
-  serial port (a socat pty pair), the ground station on a TCP server
-  endpoint, and checks a UDP client endpoint delivers HEARTBEAT to a
-  listener. `constrained` shapes the link to 64 kbit/s, 50 ms delay, 1% loss.
+  the vehicle port is unreachable from the ground side. A pymavlink vehicle
+  and ground station check: HEARTBEAT arrives; ATTITUDE sent at 50 Hz
+  arrives rate limited (measured over 6 s after a 3 s settle; the test
+  fails above 3 Hz against the 2 Hz limit; measured 1.8 to 2.2 Hz);
+  COMMAND_LONG gets a COMMAND_ACK; a burst of 20 STATUSTEXT arrives
+  complete and in order; with MAVLink 2 signing on both sides, every
+  signed frame verifies on the other side and none is rejected. The
+  `serial-tcp` variant puts the vehicle on a serial port (a socat pty
+  pair), the ground station on a TCP server endpoint, and checks a UDP
+  client endpoint delivers HEARTBEAT to a listener. `constrained` shapes
+  the link to 64 kbit/s, 50 ms delay, 1% loss.
 - **e2e three bridges, relay in the middle (clean | constrained link)**:
   three network namespaces in a chain, vehicle, relay and ground. The relay
   namespace does not forward IP, and the run checks the vehicle side is
   unreachable from the ground side, so the only path is the SDK's mesh
-  forwarding through the middle bridge, which has no MAVLink of its own.
-  The vehicle and ground bridges list each other by address only. The same
-  pymavlink checks as above run end to end, MAVLink 2 signing included, in
-  both directions.
+  forwarding through the middle bridge. The relay is configured relay-only
+  (`relay_allow`, no endpoint; `mavlink = false` on the ends), and the run
+  checks that the relay's `mesh_in` stays 0 and that neither end keeps
+  peer stats (sends MAVLink) for it. The same pymavlink checks as above run
+  end to end, MAVLink 2 signing included, in both directions.
+- **e2e bridge restarts**: two bridges in namespaces, a pymavlink vehicle
+  sending a numbered STATUSTEXT every second, and a ground station sending
+  a COMMAND_LONG every 3 s. The vehicle bridge restarts with its clock two
+  minutes back (libfaketime), first with its session file and then
+  without it, then with the real clock; then the ground bridge is stopped
+  for 8 s. After each restart the run checks HEARTBEAT is back (within
+  20 s, 45 s without the session file) and steady, a command is
+  acknowledged and STATUSTEXT flows again within 25 s; that every
+  STATUSTEXT sent while the ground bridge was down arrives after it is
+  back; that none arrives twice; and that both bridges warn about the
+  two-minute clock difference.
 - **e2e ArduPilot SITL (clean | constrained link)**: ArduPilot Copter SITL
-  (prebuilt stable binary from firmware.ardupilot.org) in the vehicle
-  namespace, connected to bridge A over TCP. A pymavlink ground station in
-  the other namespace, through bridge B, checks: HEARTBEAT; ATTITUDE,
-  SYS_STATUS, GLOBAL_POSITION_INT and GPS_RAW_INT after REQUEST_DATA_STREAM;
-  a 5-item mission uploads with MISSION_ACK accepted and reads back
-  identical; COMMAND_LONG DO_SET_MODE to GUIDED is acknowledged and the
-  heartbeat shows GUIDED; arming is acknowledged and the heartbeat shows
-  armed; NAV_TAKEOFF is acknowledged and the vehicle climbs above 5 m; LAND
-  is acknowledged. On the clean link MAVProxy runs as a second ground
-  station at the same time and must report the vehicle online.
+  (prebuilt stable binary from firmware.ardupilot.org, with the default
+  parameters from the same commit) in the vehicle namespace, connected to
+  bridge A over TCP. A pymavlink ground station in the other namespace,
+  through bridge B, checks: HEARTBEAT; ATTITUDE, SYS_STATUS,
+  GLOBAL_POSITION_INT and GPS_RAW_INT after REQUEST_DATA_STREAM; a 5-item
+  mission uploads with MISSION_ACK accepted and reads back with 5 items,
+  items 1 to 4 identical to what was sent (item 0 is home, which ArduPilot
+  replaces with the vehicle's own position, so only its presence and
+  command are checked); COMMAND_LONG DO_SET_MODE to GUIDED is acknowledged
+  and the heartbeat shows GUIDED; arming is acknowledged and the heartbeat
+  shows armed; NAV_TAKEOFF is acknowledged and the vehicle climbs above
+  5 m; LAND is acknowledged. On the clean link MAVProxy runs as a second
+  ground station at the same time and must report the vehicle online.
 
-Workflow `release` (`.github/workflows/release.yml`) builds the binaries
-and Debian packages for x86_64, arm64 and armv7, installs the amd64 package
-on a clean runner, checks the user, the store key file and its mode, and
-starts the systemd service.
+Workflow `release` (`.github/workflows/release.yml`) builds the binaries,
+tarballs and Debian packages for x86_64, arm64 and armv7 and checks their
+contents (the internal release checklist is not shipped; the tarball holds
+the quickstart scripts). It installs the amd64 package on a clean runner,
+checks the user, the store key file and its mode, and starts the systemd
+service; it installs the arm64 and armhf packages in an emulated Debian 12
+container (QEMU) and runs `op-mavlink --version` and `op-mavlink check` on
+the installed configuration there (no systemd in the container).
 
 ## Not yet tested
 
@@ -433,16 +463,24 @@ starts the systemd service.
   Bluetooth transport of its own.
 - Relaying over more than one bridge in the middle. One relay hop is
   tested.
+- That a relay's SDK cannot read what it forwards. CI checks the relay
+  bridge receives no MAVLink; the encryption is the SDK's.
 - Phones or other Offline Protocol apps on the same mesh.
 - PX4 SITL and PX4 hardware. Only ArduPilot Copter SITL is tested.
 - QGroundControl and Mission Planner. Only pymavlink and MAVProxy are used
   as ground stations in CI. QGroundControl and Mission Planner speak the
   same UDP MAVLink, but nobody has run them against the bridge in CI.
 - Real flight controllers on a UART, and real Raspberry Pi or Jetson
-  hardware. Serial is tested with a pty pair; arm builds are tested under
-  QEMU.
-- More than one vehicle bridge per ground bridge, long runs (hours), and
-  restarts during a mission upload.
+  hardware. Serial is tested with a pty pair; arm builds and packages are
+  tested under QEMU only, and the arm packages' systemd service is never
+  started.
+- Clock differences other than two minutes, clocks that jump while the
+  bridges run, and the chrony setup in docs/INTEGRATION.md.
+- More than one vehicle bridge per ground bridge, long runs (hours),
+  restarts in the middle of a mission upload or parameter download, and a
+  restart through a relay.
+- Mixed versions: a 0.1.1 bridge reads 0.1.0's batches (unit tested), but
+  a 0.1.0 bridge ignores 0.1.1's, and no mixed pair is run in CI.
 - Windows.
 
 ## Documentation
