@@ -126,8 +126,8 @@ The `stats` line (every `stats_interval_s` seconds and at shutdown):
 
 The `peer stats` line, per peer: `linked` (a direct stream is up),
 `reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
-`expired`, `overtaken` (telemetry dropped because a command, ack or other
-reliable frame from the same sender went first), `frames_out`, `bytes_out`, and on the receiving side `held`
+`expired`, `overtaken` (signed telemetry dropped because a newer frame from the same
+sender went first), `frames_out`, `bytes_out`, and on the receiving side `held`
 (reliable batches that arrived early and waited), `skipped` (gaps given up
 on after `reorder_hold_ms`), `late` (batches delivered after their place
 was skipped) and `stale` (telemetry dropped because newer traffic had

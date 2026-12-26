@@ -9,12 +9,14 @@
 //!    budget remains, the one waiting longest first. A frame that arrives
 //!    before the previous value of the same key was sent replaces it.
 //! 3. A latest-class value older than `max_age` is discarded unsent.
-//! 4. A latest-class value that a reliable frame from the same sender has
-//!    overtaken is not sent later, because a signing receiver would reject
-//!    it as older than the frame it already accepted. A HEARTBEAT whose rate
-//!    interval has passed goes along just ahead of the frame that overtook
-//!    it, budget or not, so the link stays alive during long reliable
+//! 4. A signed latest-class value that a newer frame from the same sender has
+//!    overtaken (the newer one is going now, this one still waits for its
+//!    rate interval or for budget) is not sent later, because a signing
+//!    receiver would reject it as older than the frame it already accepted.
+//!    A HEARTBEAT goes along just ahead of the newer frame, budget or not,
+//!    once half its interval has passed, so the link stays alive during long
 //!    transfers; anything else is dropped and the next value replaces it.
+//!    Unsigned frames have no such constraint and keep waiting.
 //! 5. What was taken leaves in arrival order, one batch per run of frames
 //!    of the same class.
 
@@ -27,6 +29,11 @@ fn sender_of(bytes: &[u8]) -> Option<(u8, u8)> {
         0xFE if bytes.len() > 4 => Some((bytes[3], bytes[4])),
         _ => None,
     }
+}
+
+/// Whether a frame carries a MAVLink 2 signature.
+fn is_signed(bytes: &[u8]) -> bool {
+    bytes.len() > 2 && bytes[0] == 0xFD && bytes[2] & 0x01 != 0
 }
 use std::time::{Duration, Instant};
 
@@ -83,9 +90,6 @@ pub struct QueueStats {
     pub bytes_out: u64,
 }
 
-/// A reliable frame: arrival seq, bytes, critical, sender.
-type Queued = (u64, Vec<u8>, bool, Option<(u8, u8)>);
-
 struct Pending {
     bytes: Vec<u8>,
     at: Instant,
@@ -95,7 +99,7 @@ struct Pending {
 /// Outbound state for one peer.
 pub struct PeerQueue {
     limits: Limits,
-    reliable: VecDeque<Queued>,
+    reliable: VecDeque<(u64, Vec<u8>, bool)>,
     seq: u64,
     latest: HashMap<LatestKey, Pending>,
     last_sent: HashMap<LatestKey, Instant>,
@@ -128,8 +132,7 @@ impl PeerQueue {
             self.stats.reliable_overflow += 1;
         }
         self.seq += 1;
-        let sender = sender_of(&bytes);
-        self.reliable.push_back((self.seq, bytes, critical, sender));
+        self.reliable.push_back((self.seq, bytes, critical));
     }
 
     /// Offers a latest-class frame, replacing any unsent value for its key.
@@ -196,13 +199,8 @@ impl PeerQueue {
         // (arrival seq, reliable?, critical, bytes)
         let mut taken: Vec<(u64, bool, bool, Vec<u8>)> = Vec::new();
         let mut reliable_bytes = 0usize;
-        // Newest reliable frame taken now, per sender.
-        let mut newest: HashMap<(u8, u8), u64> = HashMap::new();
-        while let Some((seq, f, c, sender)) = self.reliable.pop_front() {
+        while let Some((seq, f, c)) = self.reliable.pop_front() {
             reliable_bytes += f.len() + 2;
-            if let Some(s) = sender {
-                newest.insert(s, seq);
-            }
             taken.push((seq, true, c, f));
         }
         if reliable_bytes > 0 {
@@ -255,23 +253,36 @@ impl PeerQueue {
                 self.charge(size, messages);
             }
         }
-        // Values overtaken by a reliable frame from the same sender.
+        // Signed values overtaken by a newer frame from the same sender.
+        let mut newest: HashMap<(u8, u8), u64> = HashMap::new();
+        for (seq, _, _, bytes) in &taken {
+            if let Some(s) = sender_of(bytes) {
+                let e = newest.entry(s).or_insert(*seq);
+                *e = (*e).max(*seq);
+            }
+        }
         if !newest.is_empty() && !self.latest.is_empty() {
             let overtaken: Vec<LatestKey> = self
                 .latest
                 .iter()
-                .filter(|(k, p)| newest.get(&(k.sysid, k.compid)).is_some_and(|&s| p.seq < s))
+                .filter(|(k, p)| {
+                    is_signed(&p.bytes)
+                        && newest.get(&(k.sysid, k.compid)).is_some_and(|&s| p.seq < s)
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut size = 0usize;
             for key in overtaken {
                 let p = self.latest.remove(&key).expect("overtaken key exists");
-                let due = policy.interval_ms(key.msgid).is_some_and(|ms| {
-                    self.last_sent.get(&key).is_none_or(|t| {
-                        now.saturating_duration_since(*t) >= Duration::from_millis(ms)
-                    })
-                });
-                if key.msgid == 0 && due {
+                // A heartbeat goes along if at least half its interval has
+                // passed, so the link never looks lost for want of one.
+                let heartbeat_due = key.msgid == 0
+                    && policy.interval_ms(0).is_some_and(|ms| {
+                        self.last_sent.get(&key).is_none_or(|t| {
+                            now.saturating_duration_since(*t) >= Duration::from_millis(ms / 2)
+                        })
+                    });
+                if heartbeat_due {
                     size += p.bytes.len() + 2;
                     taken.push((p.seq, false, false, p.bytes));
                     self.last_sent.insert(key, now);
@@ -368,12 +379,18 @@ mod tests {
     }
 
     fn frame(sysid: u8, msgid: u8, tag: u8) -> Vec<u8> {
-        // Enough of a v2 header for the sender to be read.
-        vec![0xFD, 1, 0, 0, tag, sysid, 1, msgid, 0, 0, tag]
+        // Enough of a signed v2 header for the sender to be read.
+        vec![0xFD, 1, 0x01, 0, tag, sysid, 1, msgid, 0, 0, tag]
+    }
+
+    fn sent(out: &[Batch]) -> Vec<u8> {
+        out.iter()
+            .flat_map(|b| b.frames.iter().map(|f| f[4]))
+            .collect()
     }
 
     #[test]
-    fn telemetry_overtaken_by_a_command_from_the_same_sender_is_not_sent_later() {
+    fn signed_telemetry_overtaken_by_a_command_is_not_sent_later() {
         let t0 = Instant::now();
         let mut q = PeerQueue::new(limits(10_000), t0);
         // ATTITUDE was sent just now, so the next one is not due for 500 ms.
@@ -386,19 +403,54 @@ mod tests {
             sysid: 2,
             ..key(30)
         };
-        q.push_latest(other.clone(), frame(2, 30, 3), t1);
+        q.push_latest(other, frame(2, 30, 3), t1);
         q.push_reliable(frame(1, 77, 4), true);
         let out = q.poll(t1, &policy());
-        let sent: Vec<u8> = out
-            .iter()
-            .flat_map(|b| b.frames.iter().map(|f| f[4]))
-            .collect();
-        assert_eq!(sent, vec![3, 4], "the other sender's value, then the ack");
+        assert_eq!(
+            sent(&out),
+            vec![3, 4],
+            "the other sender's value, then the ack"
+        );
         assert_eq!(q.stats.overtaken, 1);
         // The overtaken value is gone, not waiting.
         assert!(q
             .poll(t0 + Duration::from_millis(600), &policy())
             .is_empty());
+    }
+
+    #[test]
+    fn signed_telemetry_overtaken_by_other_telemetry_is_not_sent_later() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        q.push_latest(key(33), frame(1, 33, 1), t0);
+        q.poll(t0, &policy());
+        let t1 = t0 + Duration::from_millis(100);
+        // GLOBAL_POSITION_INT waits for its interval; ATTITUDE is due.
+        q.push_latest(key(33), frame(1, 33, 2), t1);
+        q.push_latest(key(30), frame(1, 30, 3), t1);
+        assert_eq!(sent(&q.poll(t1, &policy())), vec![3]);
+        assert_eq!(q.stats.overtaken, 1);
+        assert!(q
+            .poll(t0 + Duration::from_millis(600), &policy())
+            .is_empty());
+    }
+
+    #[test]
+    fn unsigned_telemetry_keeps_waiting() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        let unsigned = |msgid: u8, tag: u8| vec![0xFD, 1, 0, 0, tag, 1, 1, msgid, 0, 0, tag];
+        q.push_latest(key(33), unsigned(33, 1), t0);
+        q.poll(t0, &policy());
+        let t1 = t0 + Duration::from_millis(100);
+        q.push_latest(key(33), unsigned(33, 2), t1);
+        q.push_reliable(unsigned(77, 3), true);
+        assert_eq!(sent(&q.poll(t1, &policy())), vec![3]);
+        assert_eq!(
+            sent(&q.poll(t0 + Duration::from_millis(600), &policy())),
+            vec![2]
+        );
+        assert_eq!(q.stats.overtaken, 0);
     }
 
     #[test]
@@ -414,11 +466,7 @@ mod tests {
         q.push_latest(key(0), frame(1, 0, 1), t0);
         q.push_reliable(frame(1, 22, 2), false);
         let out = q.poll(t0, &policy());
-        let sent: Vec<u8> = out
-            .iter()
-            .flat_map(|b| b.frames.iter().map(|f| f[4]))
-            .collect();
-        assert_eq!(sent, vec![1, 2]);
+        assert_eq!(sent(&out), vec![1, 2]);
         assert_eq!(out[0].kind, Kind::Latest);
         assert_eq!(q.stats.overtaken, 0);
     }

@@ -131,11 +131,15 @@ start() { # ns name cmd...
 
 if [ "$MODE" = "sitl" ]; then
   mkdir -p "$WORK/sitl"
-  (cd "$WORK/sitl" && start air sitl "$SITL" --model + --speedup 1 --defaults "$PARM" -I0 --serial0 tcp:0 \
+  (cd "$WORK/sitl" && start air sitl bash -c '"$@"; echo "[sitl exited with status $?]"' sitl \
+      "$SITL" --model + --speedup 1 --defaults "$PARM" -I0 --serial0 tcp:0 \
       --home -35.363261,149.165230,584,353)
   # Let SITL finish booting before the bridge connects to it.
   for _ in $(seq 1 60); do grep -q "on TCP port 5760" "$WORK/sitl.log" 2>/dev/null && break; sleep 0.5; done
   sleep 3
+  if grep -q "sitl exited" "$WORK/sitl.log"; then
+    echo "FAIL: SITL stopped during boot"; cat "$WORK/sitl.log"; sudo dmesg | tail -n 20 || true; exit 1
+  fi
 fi
 if [ "$MODE" = "fake" ] && [ "${VARIANT:-udp}" = "serial-tcp" ]; then
   # A virtual serial cable inside the air namespace: the bridge opens one
