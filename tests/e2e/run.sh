@@ -200,6 +200,9 @@ fi
 
 echo "---- air bridge log (tail)"; tail -n 40 "$WORK/bridge-air.log" || true
 echo "---- ground bridge log (tail)"; tail -n 40 "$WORK/bridge-ground.log" || true
+if [ -f "$WORK/sitl.log" ]; then
+  echo "---- SITL log (tail)"; tail -n 30 "$WORK/sitl.log" || true
+fi
 if [ -f "$WORK/mavproxy.log" ]; then
   echo "---- mavproxy log (tail)"; tail -n 30 "$WORK/mavproxy.log" || true
 fi

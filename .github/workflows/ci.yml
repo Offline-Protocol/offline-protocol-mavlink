@@ -142,7 +142,7 @@ jobs:
       - name: ArduPilot SITL version
         id: sitl
         run: |
-          curl -fsSL "$SITL_VERSION_URL" -o sitl-version.txt
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 "$SITL_VERSION_URL" -o sitl-version.txt
           head -1 sitl-version.txt
           echo "commit=$(head -1 sitl-version.txt | awk '{print $2}')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
@@ -152,9 +152,9 @@ jobs:
       - name: Fetch ArduPilot SITL
         run: |
           mkdir -p sitl
-          [ -x sitl/arducopter ] || curl -fsSL "$SITL_URL" -o sitl/arducopter
+          [ -x sitl/arducopter ] || curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 "$SITL_URL" -o sitl/arducopter
           chmod +x sitl/arducopter
-          [ -f sitl/copter.parm ] || curl -fsSL \
+          [ -f sitl/copter.parm ] || curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 \
             "https://raw.githubusercontent.com/ArduPilot/ardupilot/${{ steps.sitl.outputs.commit }}/Tools/autotest/default_params/copter.parm" \
             -o sitl/copter.parm
           file sitl/arducopter
