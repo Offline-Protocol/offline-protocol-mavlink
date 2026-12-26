@@ -167,6 +167,9 @@ impl State {
                 return;
             }
         };
+        if kind == wire::Kind::Reliable {
+            debug!(peer = %from, batch = header.batch, reliable = header.reliable, frames = frames.len(), "reliable batch in");
+        }
         let peer = self.peer(&from, now);
         let ready = peer.reorder.accept(kind, header, frames, now);
         if peer.reorder.session() == Some(header.session) {
@@ -252,6 +255,9 @@ impl State {
                 };
                 let mut header = peer.seq.stamp(batch.kind);
                 header.sent_ms = sent_ms;
+                if batch.kind == wire::Kind::Reliable {
+                    debug!(peer = %address, batch = header.batch, reliable = header.reliable, frames = batch.frames.len(), "reliable batch out");
+                }
                 let content = wire::encode(batch.kind, header, &batch.frames);
                 let _ = engine.send(Command::Send {
                     peer: address.clone(),

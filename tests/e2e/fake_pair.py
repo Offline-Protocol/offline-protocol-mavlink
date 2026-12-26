@@ -88,8 +88,9 @@ def vehicle(url, stop, signing, stats, stats_path=None, ticks=False):
             if t == "COMMAND_LONG" and msg.target_system == 1:
                 stats["commands"] += 1
                 m.mav.command_ack_send(msg.command, mavutil.mavlink.MAV_RESULT_ACCEPTED)
-                # A burst of status text, which must all arrive in order.
-                for i in range(20):
+                # A burst of status text after the first command, which
+                # must all arrive in order.
+                for i in range(20 if stats["commands"] == 1 else 0):
                     m.mav.statustext_send(mavutil.mavlink.MAV_SEVERITY_INFO,
                                           ("seq %02d" % i).encode())
         time.sleep(0.02)
@@ -234,6 +235,19 @@ def main():
     if texts != want:
         fail("STATUSTEXT burst incomplete or out of order: %r" % texts)
     log("STATUSTEXT burst of 20 arrived complete and in order")
+    # Four more, to tell the first command (which may wait for the SDK to
+    # finish setting up) from the steady state.
+    more = []
+    for _ in range(4):
+        time.sleep(0.5)
+        sent = time.time()
+        g.mav.command_long_send(1, 1, mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, 0, 148, 0, 0, 0, 0, 0, 0)
+        ack = g.recv_match(type="COMMAND_ACK", blocking=True, timeout=5)
+        if not ack:
+            fail("no COMMAND_ACK for a later command")
+        more.append(time.time() - sent)
+    more.sort()
+    log("later COMMAND_ACK in %.0f to %.0f ms (median %.0f ms)" % (more[0] * 1000, more[-1] * 1000, more[len(more) // 2] * 1000))
 
     if args.signing:
         # pymavlink rejects frames whose signature does not verify; count them.

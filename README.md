@@ -57,7 +57,7 @@ flowchart LR
 3. Batches of frames travel as Offline Protocol messages to the other
    bridge's address. Reliable batches use the SDK's acknowledged delivery
    with an expiry (15 s by default), so a stale command is never acted on
-   late. Telemetry goes once over a direct link and is never retried. With
+   late. Over a direct link, telemetry is sent once and not retried. With
    no direct link (for example through a relay), telemetry goes through the
    SDK's acknowledged delivery with a 3 s expiry instead, so it can be
    forwarded; set `telemetry_without_direct_link = "drop"` to not send it.
