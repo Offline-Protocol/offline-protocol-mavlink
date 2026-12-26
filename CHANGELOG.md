@@ -37,6 +37,10 @@ ignores 0.1.1's (the batch layout gained the sender's clock).
   the vehicle. New relay-only peers: `[[mesh.peers]] mavlink = false` and
   `[mesh] relay_allow`. A pure relay needs no endpoint.
   `examples/relay.toml` and Recipe 6b use them.
+- After a peer restarted, the dialling bridge could wait up to 30 s to
+  reconnect, because failed dials during earlier restarts had built up the
+  backoff. A stream that worked now resets it: the next dial is 1 s after
+  it goes down.
 - UDP server endpoints now send to at most 32 clients and TCP server
   endpoints hold at most 16.
 - Logs no longer contain colour codes when written to a file or journald.

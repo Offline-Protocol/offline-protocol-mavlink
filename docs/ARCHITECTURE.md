@@ -341,7 +341,7 @@ Counters are logged every `stats_interval_s` and at shutdown.
 
 | Failure | What happens |
 |---|---|
-| Peer stream drops | Engine marks the peer lost. Reliable batches stay queued in the SDK and go when a stream is back, unless they expire. Telemetry toward that peer is sent through short-lived reliable delivery or dropped (per `telemetry_without_direct_link`). The dialer reconnects with backoff. |
+| Peer stream drops | Engine marks the peer lost. Reliable batches stay queued in the SDK and go when a stream is back, unless they expire. Telemetry toward that peer is sent through short-lived reliable delivery or dropped (per `telemetry_without_direct_link`). The dialer tries again after 1 s, then backs off up to 30 s while dials fail. |
 | Serial device missing or unplugged | The endpoint retries every 2 s; nothing else stops. |
 | TCP client endpoint down (SITL restarting) | Retries every 2 s. |
 | Ground station silent | UDP server stops sending to a client after 60 s without traffic from it. |

@@ -412,6 +412,11 @@ impl Streams {
                         .run_stream(socket, remote, true, expected.clone())
                         .await
                     {
+                        // The peer proved its identity, so this was a real
+                        // stream that has now gone (usually the peer
+                        // restarting): try again soon, not after the
+                        // backoff built up by earlier failures.
+                        backoff = Duration::from_secs(1);
                         if expected.is_none() {
                             // Learn who lives there, so a stream they open to
                             // us is recognised and we stop dialling meanwhile.

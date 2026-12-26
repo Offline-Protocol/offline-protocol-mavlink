@@ -55,7 +55,7 @@ bridges then accept its telemetry after a short wait instead of at once
 
 | Key | Default | Meaning |
 |---|---|---|
-| `host` | unset | `host:port` to dial. Host names are resolved at every attempt. The bridge keeps one stream up and reconnects with backoff from 1 s to 30 s. |
+| `host` | unset | `host:port` to dial. Host names are resolved at every attempt. The bridge keeps one stream up: 1 s after a working stream goes down it dials again, then backs off from 1 s to 30 s while dials fail. |
 | `address` | unset | The peer's address. When set, the stream must prove exactly this address or it is closed, and the address is allowed. |
 | `mavlink` | `true` | Exchange MAVLink with this peer. Set `false` for a relay: the stream is held so the SDK can forward messages through it, but the bridge sends the relay no MAVLink and drops any it sends. Needs `address`. |
 
