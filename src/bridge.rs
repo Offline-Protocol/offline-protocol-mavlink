@@ -258,6 +258,7 @@ impl State {
                 skipped = p.reorder.stats.skipped,
                 late = p.reorder.stats.late,
                 stale = p.reorder.stats.stale,
+                repeated = p.reorder.stats.repeated,
                 "peer stats"
             );
         }

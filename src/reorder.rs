@@ -22,13 +22,17 @@
 //! - A new sender session (the sender restarted) resets the state. Batches
 //!   from an older session are treated as late.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::wire::{Header, Kind};
 
 /// Most reliable batches held per peer while waiting for a gap to fill.
 pub const MAX_HELD: usize = 256;
+
+/// Most skipped reliable indices remembered per peer, so that a batch that
+/// turns up late is delivered once and its copies are recognised.
+pub const MAX_SKIPPED: usize = 1024;
 
 /// Sender side: stamps ordering counters on outgoing batches for one peer.
 #[derive(Debug, Clone)]
@@ -75,6 +79,8 @@ pub struct ReorderStats {
     /// Latest batches dropped because something newer was already delivered
     /// or an earlier reliable batch was still missing.
     pub stale: u64,
+    /// Batches that had already been delivered.
+    pub repeated: u64,
 }
 
 struct Held {
@@ -89,6 +95,7 @@ pub struct Reorder {
     next_reliable: u64,
     last_batch: Option<u64>,
     held: BTreeMap<u64, Held>,
+    skipped: BTreeSet<u64>,
     gap_since: Option<Instant>,
     /// Counters.
     pub stats: ReorderStats,
@@ -103,6 +110,7 @@ impl Reorder {
             next_reliable: 0,
             last_batch: None,
             held: BTreeMap::new(),
+            skipped: BTreeSet::new(),
             gap_since: None,
             stats: ReorderStats::default(),
         }
@@ -142,15 +150,22 @@ impl Reorder {
                 self.next_reliable = h.reliable;
                 self.last_batch = None;
                 self.held.clear();
+                self.skipped.clear();
                 self.gap_since = None;
             }
         }
         match kind {
             Kind::Reliable => {
                 if h.reliable < self.next_reliable {
-                    self.stats.late += 1;
-                    self.note_batch(h.batch);
-                    out.push(frames);
+                    if self.skipped.remove(&h.reliable) {
+                        self.stats.late += 1;
+                        self.note_batch(h.batch);
+                        out.push(frames);
+                    } else {
+                        self.stats.repeated += 1;
+                    }
+                } else if self.held.contains_key(&h.reliable) {
+                    self.stats.repeated += 1;
                 } else if h.reliable == self.next_reliable {
                     self.note_batch(h.batch);
                     self.next_reliable += 1;
@@ -177,6 +192,10 @@ impl Reorder {
                 }
             }
             Kind::Latest => {
+                if self.last_batch == Some(h.batch) {
+                    self.stats.repeated += 1;
+                    return out;
+                }
                 let newer_seen = self.last_batch.is_some_and(|b| h.batch < b);
                 if h.reliable > self.next_reliable || newer_seen {
                     self.stats.stale += 1;
@@ -205,6 +224,13 @@ impl Reorder {
     fn skip(&mut self, out: &mut Vec<Vec<Vec<u8>>>, now: Instant) {
         if let Some((&first, _)) = self.held.iter().next() {
             self.stats.skipped += 1;
+            let from = self
+                .next_reliable
+                .max(first.saturating_sub(MAX_SKIPPED as u64));
+            self.skipped.extend(from..first);
+            while self.skipped.len() > MAX_SKIPPED {
+                self.skipped.pop_first();
+            }
             self.next_reliable = first;
             self.drain(out);
         }
@@ -345,6 +371,39 @@ mod tests {
             vec![2]
         );
         assert_eq!(p.rx.stats.late, 1);
+    }
+
+    #[test]
+    fn repeated_batches_are_dropped() {
+        let mut p = Pair::new();
+        let a = p.tx.stamp(Kind::Reliable);
+        let t = p.tx.stamp(Kind::Latest);
+        let c = p.tx.stamp(Kind::Reliable);
+        let d = p.tx.stamp(Kind::Reliable);
+        assert_eq!(tags(p.rx.accept(Kind::Reliable, a, f(1), p.t0)), vec![1]);
+        assert!(p.rx.accept(Kind::Reliable, a, f(1), p.t0).is_empty());
+        assert_eq!(tags(p.rx.accept(Kind::Latest, t, f(2), p.t0)), vec![2]);
+        assert!(p.rx.accept(Kind::Latest, t, f(2), p.t0).is_empty());
+        // A copy of a held batch.
+        assert!(p.rx.accept(Kind::Reliable, d, f(4), p.t0).is_empty());
+        assert!(p.rx.accept(Kind::Reliable, d, f(4), p.t0).is_empty());
+        assert_eq!(tags(p.rx.accept(Kind::Reliable, c, f(3), p.t0)), vec![3, 4]);
+        assert_eq!(p.rx.stats.repeated, 3);
+    }
+
+    #[test]
+    fn a_late_batch_is_delivered_only_once() {
+        let mut p = Pair::new();
+        let a = p.tx.stamp(Kind::Reliable);
+        let b = p.tx.stamp(Kind::Reliable);
+        let c = p.tx.stamp(Kind::Reliable);
+        p.rx.accept(Kind::Reliable, a, f(1), p.t0);
+        p.rx.accept(Kind::Reliable, c, f(3), p.t0);
+        p.rx.tick(p.t0 + HOLD);
+        assert_eq!(tags(p.rx.accept(Kind::Reliable, b, f(2), p.t0)), vec![2]);
+        assert!(p.rx.accept(Kind::Reliable, b, f(2), p.t0).is_empty());
+        assert_eq!(p.rx.stats.late, 1);
+        assert_eq!(p.rx.stats.repeated, 1);
     }
 
     #[test]

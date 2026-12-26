@@ -93,6 +93,7 @@ Frames read on one endpoint are also forwarded to the other local endpoints
 | `forward_unknown` | `true` | Forward message ids that are not in the bundled ArduPilot dialect (which includes `common`). Their CRC cannot be checked. They are treated as telemetry. |
 | `local_forwarding` | `true` | Forward frames between local endpoints, as mavlink-router does. Set `false` if another router already does this. |
 | `dedup_window_ms` | `1000` | An identical frame seen again within this window is a duplicate or an echo and is dropped. |
+| `reorder_hold_ms` | `2000` | A reliable batch that arrives before one sent earlier waits this long for it, then the bridge skips the missing one and moves on. Longer waits keep order through slower relays; shorter waits cut the delay a lost batch adds to the commands behind it. |
 | `stats_interval_s` | `60` | How often counters are logged at info level. `0` turns it off. |
 
 ### `[traffic.rates]`

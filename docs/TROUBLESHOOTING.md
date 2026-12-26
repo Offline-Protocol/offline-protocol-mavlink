@@ -100,9 +100,13 @@ Look for `peer stream up` on both sides.
 - **Signed frames rejected by the autopilot or ground station.** The bridge
   does not change signed frames. Check that both ends use the same key and
   that clocks are sane (MAVLink signing timestamps are based on time since
-  2015). Frames from one sender leave the bridge in their original order,
-  but telemetry that is coalesced or expires is never sent, so a receiver
-  sees gaps, which signing allows.
+  2015). The receiving bridge restores send order and drops telemetry that
+  was overtaken, and coalesced or expired telemetry is never sent, so a
+  receiver sees gaps, which signing allows. If the peer stats line shows
+  `skipped` rising, reliable batches are being lost or delayed past
+  `reorder_hold_ms`; a batch that turns up after its place was skipped is
+  still delivered (`late`) and the receiver may reject it if it is signed.
+  Raise `reorder_hold_ms` on slow relays.
 
 ## Debug counters
 
@@ -122,4 +126,9 @@ The `stats` line (every `stats_interval_s` seconds and at shutdown):
 
 The `peer stats` line, per peer: `linked` (a direct stream is up),
 `reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
-`expired`, `frames_out`, `bytes_out`.
+`expired`, `frames_out`, `bytes_out`, and on the receiving side `held`
+(reliable batches that arrived early and waited), `skipped` (gaps given up
+on after `reorder_hold_ms`), `late` (batches delivered after their place
+was skipped) and `stale` (telemetry dropped because newer traffic had
+already been delivered) and `repeated` (batches that arrived a second time
+and were dropped).

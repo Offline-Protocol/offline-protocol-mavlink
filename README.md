@@ -266,9 +266,10 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **MAVLink signing.** The bridge forwards signed frames byte for byte and
   never signs or verifies them itself. If you enable MAVLink 2 signing on
   the autopilot and the ground station, signatures are checked end to end
-  by them, which protects commands even from a compromised bridge. Frames
-  from one sender leave the bridge in their original order, so receivers'
-  timestamp checks pass.
+  by them, which protects commands even from a compromised bridge. The
+  receiving bridge puts frames from one sender back in the order they were
+  sent, and drops telemetry that was overtaken, so receivers' timestamp
+  checks pass, including across a relay.
 - **What the bridge does not protect against.** A device that holds an
   allowed identity and its store key, a compromised companion computer, or
   radio jamming.
@@ -285,7 +286,9 @@ on `main`:
   route expiry, never back to the mesh), duplicate and echo suppression,
   latest-value coalescing, per-message rate limits, the byte budget
   (commands go, telemetry waits), arrival order across classes, reliable
-  queue overflow, the batch codec, configuration parsing and validation,
+  queue overflow, restoring send order on the receiving side (early,
+  late, lost and overtaken batches, sender restarts), the batch codec,
+  configuration parsing and validation,
   the stream rule of one stream per address, and the allow list. Then a
   loopback run: two bridges on one machine, a pymavlink vehicle and ground
   station, with MAVLink 2 signing on.
@@ -304,6 +307,14 @@ on `main`:
   serial port (a socat pty pair), the ground station on a TCP server
   endpoint, and checks a UDP client endpoint delivers HEARTBEAT to a
   listener. `constrained` shapes the link to 64 kbit/s, 50 ms delay, 1% loss.
+- **e2e three bridges, relay in the middle (clean | constrained link)**:
+  three network namespaces in a chain, vehicle, relay and ground. The relay
+  namespace does not forward IP, and the run checks the vehicle side is
+  unreachable from the ground side, so the only path is the SDK's mesh
+  forwarding through the middle bridge, which has no MAVLink of its own.
+  The vehicle and ground bridges list each other by address only. The same
+  pymavlink checks as above run end to end, MAVLink 2 signing included, in
+  both directions.
 - **e2e ArduPilot SITL (clean | constrained link)**: ArduPilot Copter SITL
   (prebuilt stable binary from firmware.ardupilot.org) in the vehicle
   namespace, connected to bridge A over TCP. A pymavlink ground station in
@@ -327,8 +338,8 @@ starts the systemd service.
   machines). CI uses virtual Ethernet with shaping.
 - Bluetooth LE. This bridge carries peer streams over IP only; it has no
   Bluetooth transport of its own.
-- Relaying over more than one hop (a third bridge or another Offline
-  Protocol device in the middle).
+- Relaying over more than one bridge in the middle. One relay hop is
+  tested.
 - Phones or other Offline Protocol apps on the same mesh.
 - PX4 SITL and PX4 hardware. Only ArduPilot Copter SITL is tested.
 - QGroundControl and Mission Planner. Only pymavlink and MAVProxy are used
@@ -337,8 +348,8 @@ starts the systemd service.
 - Real flight controllers on a UART, and real Raspberry Pi or Jetson
   hardware. Serial is tested with a pty pair; arm builds are tested under
   QEMU.
-- More than two bridges, long runs (hours), and restarts during a mission
-  upload.
+- More than one vehicle bridge per ground bridge, long runs (hours), and
+  restarts during a mission upload.
 - Windows.
 
 ## Documentation

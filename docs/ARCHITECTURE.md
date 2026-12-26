@@ -105,8 +105,11 @@ Every `flush_interval_ms` (50 ms), each peer's queue is polled:
    a receiver rejects a signed frame whose timestamp is not newer than the
    last one it accepted from that sender.
 
-Each batch becomes one SDK message, `opmav1:` plus base64 of a kind byte and
-length-prefixed frames:
+Each batch becomes one SDK message, `opmav1:` plus base64 of a kind byte,
+three ordering counters and length-prefixed frames (the layout is in
+`src/wire.rs`). The counters are the sender's start time, a per-peer batch
+counter and a per-peer reliable index; the receiver uses them to restore
+send order (below).
 
 - **Reliable batch**: `send_message_with` at critical priority when it
   holds a command-family frame, high priority otherwise, with
@@ -126,12 +129,28 @@ length-prefixed frames:
    taken from the MLS session.
 2. The sender must be allowed (`mesh.allow`, `mesh.peers[].address`, or
    `allow_any_peer`). Otherwise the batch is dropped and counted.
-3. Each frame is parsed again (it must be exactly one well-formed frame).
-4. **Dedup.** A frame seen in the last `dedup_window_ms` (sent or received)
+3. **Restore send order.** The SDK delivers each message on its own, and
+   messages of different priorities, or a reliable message that had to be
+   resent, can overtake each other, most of all across a relay. MAVLink 2
+   signing would reject the older frame that arrives second. So, per peer:
+   - reliable batches are delivered in index order; one that arrives early
+     waits for the ones before it for up to `reorder_hold_ms` (2 s), then
+     the missing ones are skipped. A skipped batch that turns up later is
+     still delivered.
+   - a latest batch is delivered only if every reliable batch sent before
+     it has been delivered and nothing newer has been. Otherwise it is
+     dropped as stale; the next value replaces it anyway.
+   - a batch that was already delivered (a resend that crossed its
+     acknowledgement, or a copy over a second path) is dropped; signing
+     receivers reject a repeated frame.
+   - a new sender start time (the other bridge restarted) starts the
+     counters over.
+4. Each frame is parsed again (it must be exactly one well-formed frame).
+5. **Dedup.** A frame seen in the last `dedup_window_ms` (sent or received)
    is dropped. This catches the same frame arriving twice, for example over
    two paths.
-5. **Learn** the frame's system as living behind this peer.
-6. **Route** to local endpoints by target, as above. A frame from the mesh
+6. **Learn** the frame's system as living behind this peer.
+7. **Route** to local endpoints by target, as above. A frame from the mesh
    is never sent to the mesh again. Relaying across more than one hop is the
    SDK's job, which keeps routing loops out of the bridge entirely.
 
@@ -139,7 +158,7 @@ length-prefixed frames:
 
 | Class | What | Delivery | Rate |
 |---|---|---|---|
-| reliable | commands, acks, mission, parameter, fence, rally, status text | SDK acknowledged, in order, with expiry | not limited; spends the budget first |
+| reliable | commands, acks, mission, parameter, fence, rally, status text | SDK acknowledged, with expiry; put back in send order by the receiver | not limited; spends the budget first |
 | latest | all other telemetry | once over the direct stream (or short-lived reliable without one) | per message, 2 Hz default, HEARTBEAT 1 Hz |
 | drop | manual control, log and image transfer, RTCM | never sent over the mesh | |
 
@@ -148,7 +167,8 @@ these defaults:
 
 - Commands and protocols that are request/response (mission, parameters,
   FTP) break if a single frame is lost or replaced, so they are reliable.
-  The mission protocol also depends on order, which the SDK keeps.
+  The mission protocol also depends on order, which the receiving bridge
+  restores (step 3 above).
 - Telemetry is a stream of states. Only the newest state matters, so
   coalescing it is both correct and the only way to fit a 50 Hz attitude
   stream into a link of a few kilobytes per second.
