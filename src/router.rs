@@ -13,6 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use crate::frame::Frame;
+
 /// Where a frame came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -82,6 +84,11 @@ impl Router {
                     .insert(p.clone(), Seen { at: now });
             }
         }
+    }
+
+    /// Records where the sender of `frame` lives, as [`Router::learn`] does.
+    pub fn learn_frame(&mut self, frame: &Frame, source: &Source, now: Instant) {
+        self.learn(frame.sysid, frame.compid, source, now);
     }
 
     /// Forgets an endpoint (a TCP client left).
