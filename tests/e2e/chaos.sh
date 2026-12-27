@@ -84,7 +84,16 @@ listen = "127.0.0.1:5770"'
 fi
 AIR_EXTRA=""
 if [ "$SCENARIO" = "fuzz" ]; then
+  # The fuzzers get endpoints of their own, as on the ground side. Sent to
+  # the vehicle's own UDP port, the flood fills that socket's receive
+  # buffer and the kernel drops the vehicle's datagrams too (about 14,000
+  # drops per run, RcvbufErrors), which no bridge can prevent.
   AIR_EXTRA='
+[[endpoint]]
+name = "fuzz-udp"
+type = "udp-server"
+listen = "127.0.0.1:14552"
+
 [[endpoint]]
 name = "fuzz-tcp"
 type = "tcp-server"
@@ -278,7 +287,7 @@ case "$SCENARIO" in
             cat "$WORK/crowd.log"
             sleep 10
             CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
-  fuzz)     in_ns air "$PY" "$HERE/net_fuzz.py" endpoints --udp 127.0.0.1:14551 --tcp 127.0.0.1:5771 \
+  fuzz)     in_ns air "$PY" "$HERE/net_fuzz.py" endpoints --udp 127.0.0.1:14552 --tcp 127.0.0.1:5771 \
                 --seconds 30 > "$WORK/fuzz-air.log" 2>&1 || { cat "$WORK/fuzz-air.log"; exit 1; }
             in_ns ground "$PY" "$HERE/net_fuzz.py" endpoints --udp 127.0.0.1:14562 --tcp 127.0.0.1:5770 \
                 --seconds 30 > "$WORK/fuzz-ground.log" 2>&1 || { cat "$WORK/fuzz-ground.log"; exit 1; }

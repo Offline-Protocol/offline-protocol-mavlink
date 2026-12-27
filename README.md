@@ -325,6 +325,12 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **Peers.** At most 16 peer streams per bridge (12 inbound, 4 from one IP).
 - **Local clients.** A `udp-server` endpoint sends to at most 32 client
   addresses, a `tcp-server` endpoint holds at most 16 clients.
+- **A flooded UDP endpoint loses datagrams in the kernel.** If anything
+  else sends heavily to the UDP port your vehicle or ground station uses,
+  the socket's receive buffer fills and the kernel drops datagrams before
+  the bridge reads them, the vehicle's included (CI saw about 14,000 drops
+  in 30 s of fuzzing one port). Give each vehicle and ground station its
+  own endpoint, or use TCP or serial for the vehicle.
 - **Restarts.** After either bridge restarts, telemetry is back within a
   few seconds (measured in CI, below). Commands the SDK stored for a bridge
   that was down are delivered when it is back, unless they expired.
