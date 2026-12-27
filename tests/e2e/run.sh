@@ -172,6 +172,9 @@ if [ "$MODE" = "sitl" ]; then
     # Heartbeat continuity through a 30 s outage: a second ground station
     # records ArduPilot's HEARTBEAT and sends a COMMAND_LONG every 3 s
     # (ArduPilot acknowledges the unknown command id as unsupported).
+    # Commands sent in the 6 s before the outage are not owed: on the lossy
+    # link a command and its ack took up to 3.8 s before it, and one still
+    # in flight when the link goes dark expires with the 15 s TTL.
     EV="$WORK/outage-events.jsonl"; : > "$EV"; : > "$WORK/outage-phases.txt"
     in_ns ground "$PY" "$HERE/chaos_tool.py" gcs --url "$GCS_URL" --sysid 253 --targets 1 \
         --events "$EV" --cmd-interval 3 > "$WORK/outage-gcs.log" 2>&1 &
@@ -184,6 +187,7 @@ if [ "$MODE" = "sitl" ]; then
     sleep 2
     "$PY" "$HERE/chaos_tool.py" check --events "$EV" --vehicles 1 --phases "$WORK/outage-phases.txt" \
         --recovery "${OUTAGE_RECOVERY_S:-30}" --max-hb-gap "${OUTAGE_MAX_GAP_S:-10}" --settle 20 \
+        --outage-lead "${OUTAGE_LEAD_S:-6}" \
         --min-ack-ratio "${OUTAGE_ACK_RATIO:-0.9}" --report "$WORK/report-outage-$PROFILE.json" || rc=$?
   fi
 else

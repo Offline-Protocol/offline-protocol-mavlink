@@ -386,10 +386,11 @@ def check(args):
 
     def excused(t):
         # Inside a declared outage, within the recovery allowance after it,
-        # or less than OUTAGE_LEAD_S before it: a command sent 40 ms before
+        # or less than --outage-lead before it: a command sent 40 ms before
         # the link went dark was lost with it in one CI run (its ack needed
-        # 100 ms, and a 30 s outage outlasts the 15 s command TTL).
-        return any(s - OUTAGE_LEAD_S <= t <= e + args.recovery for _, s, e in windows)
+        # 100 ms, and a 30 s outage outlasts the 15 s command TTL). On a
+        # lossy link a round trip takes seconds, so the lead is longer there.
+        return any(s - args.outage_lead <= t <= e + args.recovery for _, s, e in windows)
 
     owed_ticks, owed_cmds, vehicle_rejects = {}, {}, {}
 
@@ -683,6 +684,8 @@ def main():
     c.add_argument("--no-foreign", action="store_true")
     c.add_argument("--first-command", type=int, default=0)
     c.add_argument("--recovery", type=float, default=60, help="seconds allowed after an outage")
+    c.add_argument("--outage-lead", type=float, default=OUTAGE_LEAD_S,
+                   help="commands sent this close before an outage are not owed (their round trip may not finish)")
     c.add_argument("--settle", type=float, default=20, help="ignore commands and ticks this close to the end")
     c.add_argument("--max-hb-gap", type=float, default=5)
     c.add_argument("--min-attitude", type=int, default=1)
