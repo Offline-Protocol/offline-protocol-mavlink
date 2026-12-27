@@ -50,6 +50,16 @@ const MAX_PER_IP: usize = 4;
 const RACE: Duration = Duration::from_secs(3);
 /// A held stream that carried authenticated traffic this recently is live.
 const LIVE: Duration = Duration::from_secs(10);
+/// How long sent data may stay unacknowledged before the kernel drops the
+/// connection (Linux `TCP_USER_TIMEOUT`). After an outage TCP's
+/// retransmission timer may have backed off to a minute or more, and an open
+/// stream carries nothing until it fires; a fresh connection starts over.
+/// Long enough that a lossy but working link (20% loss, 300 ms delay) is not
+/// dropped for an ordinary run of lost retransmissions.
+pub const USER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait between dials to a configured peer, so a link that comes
+/// back is used within seconds. A dial to an absent peer is one SYN.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
 
@@ -508,9 +518,14 @@ impl Streams {
                 backoff = Duration::from_secs(1);
             }
             tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            backoff = next_backoff(backoff);
         }
     }
+}
+
+/// The wait before the next dial after one that failed.
+fn next_backoff(backoff: Duration) -> Duration {
+    (backoff * 2).min(MAX_BACKOFF)
 }
 
 fn tune(socket: &TcpStream) {
@@ -522,6 +537,8 @@ fn tune(socket: &TcpStream) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keepalive = keepalive.with_retries(3);
     let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
 }
 
 #[cfg(test)]
@@ -639,6 +656,33 @@ mod tests {
             n, 0,
             "the listener sent {n} bytes to a dialer that proved nothing"
         );
+    }
+
+    #[test]
+    fn a_peer_is_redialled_within_seconds_after_a_long_outage() {
+        let mut b = Duration::from_secs(1);
+        for _ in 0..20 {
+            b = next_backoff(b);
+        }
+        assert!(b <= Duration::from_secs(5), "dial backoff grows to {b:?}");
+    }
+
+    /// After an outage, TCP's retransmission timer may have backed off to a
+    /// minute or more, and a stream that is still open carries nothing until
+    /// it fires. With a user timeout the kernel drops a connection whose data
+    /// has gone unacknowledged that long, and the dialler starts a fresh one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn streams_give_up_on_unacknowledged_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let c = TcpStream::connect(at).await.expect("connect");
+        tune(&c);
+        let t = socket2::SockRef::from(&c)
+            .tcp_user_timeout()
+            .expect("read option");
+        assert_eq!(t, Some(USER_TIMEOUT));
+        assert!(USER_TIMEOUT <= Duration::from_secs(20), "{USER_TIMEOUT:?}");
     }
 
     #[test]
