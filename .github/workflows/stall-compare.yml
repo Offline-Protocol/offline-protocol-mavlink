@@ -1,0 +1,62 @@
+name: stall-compare (temporary diagnosis)
+
+# Do the HEARTBEAT gaps on clean links come from the SDK's store writes?
+# Same scenarios with the bridges' data on the runner's disk and on tmpfs.
+on:
+  push:
+    branches: [diag/engine-stalls]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: target/release/op-mavlink
+          retention-days: 2
+  run:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [v1, clients, flood, soak]
+        store: [disk, tmpfs]
+        run: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 faketime libfaketime >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: Run
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          if [ "${{ matrix.store }}" = tmpfs ]; then export WORK=/dev/shm/e2e; else export WORK="${{ runner.temp }}/e2e"; fi
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          if [ "${{ matrix.scenario }}" = soak ]; then tests/e2e/soak.sh bin/op-mavlink 3; else tests/e2e/chaos.sh bin/op-mavlink ${{ matrix.scenario }}; fi
+      - if: always()
+        run: grep -h "held the engine thread" "$WORK"/bridge-*.log || echo "no slow SDK calls"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stall-${{ matrix.scenario }}-${{ matrix.store }}-${{ matrix.run }}
+          path: |
+            ${{ env.WORK }}/*.log
+            ${{ env.WORK }}/*.json
+            ${{ env.WORK }}/*.jsonl
+          retention-days: 3

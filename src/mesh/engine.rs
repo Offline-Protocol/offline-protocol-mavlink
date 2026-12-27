@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use offline_protocol::{
@@ -32,6 +32,11 @@ use crate::wire;
 const TICK: Duration = Duration::from_millis(10);
 /// Inbound messages handed to the engine per tick.
 const MAX_RECEIVES_PER_TICK: usize = 200;
+/// An SDK call that keeps the engine thread this long is reported: nothing
+/// reaches or leaves the mesh meanwhile, in either direction.
+const SLOW_CALL: Duration = Duration::from_millis(250);
+/// Slow calls are summed and reported at most this often.
+const SLOW_REPORT: Duration = Duration::from_secs(10);
 
 /// What the engine is asked to do.
 #[derive(Debug)]
@@ -243,6 +248,44 @@ struct Engine {
     pair: FileStorePair,
     events: Arc<Mutex<VecDeque<Event>>>,
     address: String,
+    slow: SlowCalls,
+}
+
+/// SDK calls that held the engine thread for [`SLOW_CALL`] or longer, since
+/// the last report.
+#[derive(Default)]
+struct SlowCalls {
+    count: u64,
+    total: Duration,
+    worst: Duration,
+    worst_kind: &'static str,
+    reported: Option<Instant>,
+}
+
+impl SlowCalls {
+    fn note(&mut self, kind: &'static str, took: Duration, now: Instant) {
+        if took >= SLOW_CALL {
+            self.count += 1;
+            self.total += took;
+            if took > self.worst {
+                self.worst = took;
+                self.worst_kind = kind;
+            }
+        }
+        if self.count > 0 && self.reported.is_none_or(|t| now - t >= SLOW_REPORT) {
+            warn!(
+                calls = self.count,
+                total_ms = self.total.as_millis() as u64,
+                worst_ms = self.worst.as_millis() as u64,
+                worst = self.worst_kind,
+                "the SDK held the engine thread; nothing crossed the mesh meanwhile (a slow disk under data_dir is the usual cause)"
+            );
+            *self = Self {
+                reported: Some(now),
+                ..Self::default()
+            };
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -270,6 +313,7 @@ impl Engine {
             pair,
             events,
             address,
+            slow: SlowCalls::default(),
         };
         // The peer-stream layer is up for as long as the bridge runs.
         if let Some(slot) = engine.slot() {
@@ -308,19 +352,22 @@ impl Engine {
             match commands.recv_timeout(TICK) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(cmd) => {
-                    self.handle(cmd, &out);
+                    self.timed_handle(cmd, &out);
                     // Handle everything already queued before ticking.
                     while let Ok(cmd) = commands.try_recv() {
                         if matches!(cmd, Command::Shutdown) {
                             self.stop();
                             return;
                         }
-                        self.handle(cmd, &out);
+                        self.timed_handle(cmd, &out);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            let start = Instant::now();
             self.tick(&out);
+            let now = Instant::now();
+            self.slow.note("tick", now - start, now);
         }
         self.stop();
     }
@@ -329,6 +376,20 @@ impl Engine {
         let _ = self.protocol.stop();
         self.pair.close();
         info!("engine stopped");
+    }
+
+    fn timed_handle(&mut self, cmd: Command, out: &UnboundedSender<Output>) {
+        let kind = match &cmd {
+            Command::StreamUp(_) => "stream up",
+            Command::StreamBody(..) => "received",
+            Command::StreamDown(_) => "stream down",
+            Command::Send { .. } => "send",
+            Command::Shutdown => "shutdown",
+        };
+        let start = Instant::now();
+        self.handle(cmd, out);
+        let now = Instant::now();
+        self.slow.note(kind, now - start, now);
     }
 
     fn handle(&mut self, cmd: Command, out: &UnboundedSender<Output>) {
@@ -487,5 +548,42 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod slow_call_tests {
+    use super::*;
+
+    #[test]
+    fn slow_calls_are_summed_and_reported_at_most_every_ten_seconds() {
+        let t0 = Instant::now();
+        let mut s = SlowCalls::default();
+        s.note("send", Duration::from_millis(5), t0);
+        assert_eq!(s.count, 0);
+        assert!(s.reported.is_none(), "a fast call is not reported");
+        s.note("send", Duration::from_millis(300), t0);
+        assert_eq!(
+            s.reported,
+            Some(t0),
+            "the first slow call is reported at once"
+        );
+        assert_eq!(s.count, 0);
+        s.note(
+            "received",
+            Duration::from_millis(900),
+            t0 + Duration::from_secs(1),
+        );
+        s.note(
+            "tick",
+            Duration::from_millis(400),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(s.count, 2, "held until ten seconds after the last report");
+        assert_eq!(s.worst_kind, "received");
+        assert_eq!(s.total, Duration::from_millis(1300));
+        s.note("tick", Duration::ZERO, t0 + Duration::from_secs(10));
+        assert_eq!(s.count, 0);
+        assert_eq!(s.reported, Some(t0 + Duration::from_secs(10)));
     }
 }
