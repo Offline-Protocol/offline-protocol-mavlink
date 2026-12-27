@@ -167,9 +167,18 @@ could measure.
   `[traffic.rates]` on the vehicle-side bridge, and the budget if the link
   can take it. `coalesced` rising is normal; `expired` rising means the
   budget is too small for the rates you asked for.
-- **Latency grows over minutes.** The budget is above what the link can
-  carry, so frames queue in TCP and in the SDK. Lower
-  `max_bytes_per_sec` until latency stays flat.
+- **Telemetry thins out on a slow or lossy link, `backlogged` rising.**
+  The link carries less than the budget. While the stream to a peer has
+  more than 2 KB waiting, the bridge sends only commands, acknowledgements,
+  the mission, parameters and STATUSTEXT, and keeps the newest telemetry
+  values until there is room, so commands do not wait behind old
+  telemetry. This is working as intended; lower `max_bytes_per_sec` toward
+  what the link carries if you want steadier telemetry.
+- **Latency grows over minutes.** The bridge keeps the kernel's send
+  buffer for a peer stream small (about half a second of the budget) and
+  holds telemetry back when it is full, so this should not happen from
+  telemetry. If it does, a reliable backlog is the cause (see the first
+  item), or the SDK is relaying other traffic through this stream.
 - **`endpoint_overflow` rising.** A local endpoint cannot keep up, usually a
   serial link at a low baud rate receiving more than it can carry. Raise the
   baud rate or lower rates on the other side.
@@ -207,7 +216,10 @@ The `stats` line (every `stats_interval_s` seconds and at shutdown):
 The `peer stats` line, per peer: `linked` (a direct stream is up),
 `clock_ahead_ms` (how far the peer's clock is ahead of this one, negative
 if behind), `reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
-`expired`, `overtaken` (signed telemetry dropped because a newer frame from the same
+`expired`, `keys_refused` (telemetry from a new sender or message refused
+because the table was full), `backlogged` (flushes that held telemetry back
+because the stream to the peer had more than 2 KB waiting), `overtaken`
+(signed telemetry dropped because a newer frame from the same
 sender went first), `frames_out`, `bytes_out`, and on the receiving side `held`
 (reliable batches that arrived early and waited), `skipped` (gaps given up
 on after `reorder_hold_ms`), `late` (reliable batches delivered out of
