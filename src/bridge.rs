@@ -12,11 +12,11 @@ use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
 use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
-use crate::mesh::streams::{Admission, LinkEvent, Streams};
+use crate::mesh::streams::{send_buffer_for, Admission, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
 use crate::reorder::{next_session, Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
-use crate::scheduler::{Limits, PeerQueue};
+use crate::scheduler::{Limits, PeerQueue, BACKLOG_HOLD_BYTES};
 use crate::wire;
 
 /// How long a learned route stays valid without traffic.
@@ -70,6 +70,8 @@ fn wall_ms() -> u64 {
 }
 
 struct State {
+    /// Bytes waiting in the write queue of the stream to a peer.
+    backlog: Box<dyn Fn(&str) -> usize + Send>,
     policy: Policy,
     router: Router,
     dedup: Dedup,
@@ -284,7 +286,10 @@ impl State {
             // The SDK's expiry is judged by the receiver's clock: allow for
             // how far ahead it is (see crate::clock).
             let allowance = peer.clock.expiry_allowance_ms(now);
-            for batch in peer.queue.poll(now, &self.policy) {
+            // A stream that cannot keep up gets reliable frames only; see
+            // crate::scheduler::BACKLOG_HOLD_BYTES.
+            let room = (self.backlog)(address) <= BACKLOG_HOLD_BYTES;
+            for batch in peer.queue.poll_paced(now, &self.policy, room) {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {
                         critical: batch.critical,
@@ -345,6 +350,7 @@ impl State {
                 coalesced = s.coalesced,
                 expired = s.expired,
                 keys_refused = s.keys_refused,
+                backlogged = s.backlogged,
                 overtaken = s.overtaken,
                 frames_out = s.frames_out,
                 bytes_out = s.bytes_out,
@@ -402,6 +408,7 @@ pub async fn run(config: Config) -> Result<()> {
         config.mesh.max_streams,
         engine.commands.clone(),
         link_tx,
+        send_buffer_for(config.traffic.max_bytes_per_sec),
     );
     if let Some(listen) = config.mesh.listen {
         let listener = tokio::net::TcpListener::bind(listen)
@@ -443,7 +450,9 @@ pub async fn run(config: Config) -> Result<()> {
 
     let t = &config.traffic;
     let now = Instant::now();
+    let backlog_streams = streams.clone();
     let mut state = State {
+        backlog: Box::new(move |a| backlog_streams.backlog(a)),
         policy,
         router: Router::new(ROUTE_TTL, t.local_forwarding),
         dedup: Dedup::new(Duration::from_millis(t.dedup_window_ms)),

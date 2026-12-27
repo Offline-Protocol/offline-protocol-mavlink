@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,36 @@ const RACE: Duration = Duration::from_secs(3);
 const LIVE: Duration = Duration::from_secs(10);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
+/// The kernel send buffer asked for per peer stream: a quarter of a second
+/// of the budget (Linux doubles what is asked, so about half a second), at
+/// least [`MIN_SEND_BUFFER`]. The default buffer holds seconds of data on a
+/// slow link: telemetry in it can no longer be replaced by newer values, and
+/// commands wait behind it (9 s in one CI run at 20 % loss and 300 ms delay).
+/// With a small buffer the backlog stays in this bridge's write queue,
+/// where [`Streams::backlog`] sees it and the scheduler holds telemetry
+/// back (see `crate::bridge`).
+pub fn send_buffer_for(bytes_per_sec: u64) -> usize {
+    ((bytes_per_sec / 4) as usize).clamp(MIN_SEND_BUFFER, 1 << 20)
+}
+
+/// Smallest send buffer asked for (Linux's own floor is 4608 bytes).
+pub const MIN_SEND_BUFFER: usize = 2304;
+
+/// A stream's write queue, and how many bytes are in it.
+#[derive(Clone)]
+struct Writer {
+    tx: mpsc::Sender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Writer {
+    fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
 
 /// Link changes the bridge hears about.
 #[derive(Debug, Clone)]
@@ -100,7 +130,7 @@ impl Admission {
 struct Held {
     conn: u64,
     dialed: bool,
-    writer: mpsc::Sender<Vec<u8>>,
+    writer: Writer,
     close: watch::Sender<bool>,
     /// When this stream claimed the address.
     since: Instant,
@@ -130,6 +160,8 @@ struct Inner {
     next_conn: AtomicU64,
     engine: std::sync::mpsc::Sender<Command>,
     links: mpsc::UnboundedSender<LinkEvent>,
+    /// Kernel send buffer for each stream (see [`send_buffer_for`]).
+    send_buffer: usize,
 }
 
 /// What claiming an address decided.
@@ -170,6 +202,7 @@ impl Streams {
         max_streams: usize,
         engine: std::sync::mpsc::Sender<Command>,
         links: mpsc::UnboundedSender<LinkEvent>,
+        send_buffer: usize,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -181,6 +214,7 @@ impl Streams {
                 next_conn: AtomicU64::new(1),
                 engine,
                 links,
+                send_buffer,
             }),
         }
     }
@@ -192,15 +226,32 @@ impl Streams {
             t.by_address.get(to).map(|h| h.writer.clone())
         };
         match writer {
-            Some(w) => match w.try_send(body) {
-                Ok(()) => true,
-                Err(_) => {
-                    warn!(peer = %to, "stream write queue full; body dropped (the SDK retries reliable messages)");
-                    false
+            Some(w) => {
+                let n = body.len();
+                // Counted before the writer task can take it off.
+                w.queued.fetch_add(n, Ordering::Relaxed);
+                match w.tx.try_send(body) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        w.queued.fetch_sub(n, Ordering::Relaxed);
+                        warn!(peer = %to, "stream write queue full; body dropped (the SDK retries reliable messages)");
+                        false
+                    }
                 }
-            },
+            }
             None => false,
         }
+    }
+
+    /// Bytes waiting in the write queue of the stream holding `to` (0 if no
+    /// stream holds it). The kernel buffer is kept small (see
+    /// [`send_buffer_for`]), so on a link slower than what is sent, this is
+    /// where the backlog builds.
+    pub fn backlog(&self, to: &str) -> usize {
+        let t = self.inner.table.lock().expect("stream table");
+        t.by_address
+            .get(to)
+            .map_or(0, |h| h.writer.queued.load(Ordering::Relaxed))
     }
 
     /// Whether a stream holds `address` now.
@@ -257,7 +308,7 @@ impl Streams {
         conn: u64,
         address: &str,
         dialed: bool,
-        writer: mpsc::Sender<Vec<u8>>,
+        writer: Writer,
         close: watch::Sender<bool>,
         now: Instant,
     ) -> Claim {
@@ -333,7 +384,7 @@ impl Streams {
             debug!(%remote, "stream refused: limits reached");
             return None;
         };
-        tune(&socket);
+        tune(&socket, self.inner.send_buffer);
         let (mut rd, mut wr) = socket.into_split();
 
         // Preamble first, in both directions.
@@ -346,6 +397,8 @@ impl Streams {
             }
         };
         let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
+        let wtx = Writer::new(wtx);
+        let queued = wtx.queued.clone();
         let (close_tx, mut close_rx) = watch::channel(false);
         // The dialer sends its assertion at once. The listener sends its own
         // only after the dialer's has verified and been admitted, so whoever
@@ -366,8 +419,13 @@ impl Streams {
                 return;
             }
             while let Some(body) = wrx.recv().await {
-                let Ok(f) = frame(&body) else { continue };
-                if wr.write_all(&f).await.is_err() {
+                let n = body.len();
+                let written = match frame(&body) {
+                    Ok(f) => wr.write_all(&f).await.is_ok(),
+                    Err(_) => true,
+                };
+                queued.fetch_sub(n, Ordering::Relaxed);
+                if !written {
                     break;
                 }
             }
@@ -528,7 +586,7 @@ fn next_backoff(backoff: Duration) -> Duration {
     (backoff * 2).min(MAX_BACKOFF)
 }
 
-fn tune(socket: &TcpStream) {
+fn tune(socket: &TcpStream, send_buffer: usize) {
     let _ = socket.set_nodelay(true);
     let sock = socket2::SockRef::from(socket);
     let keepalive = socket2::TcpKeepalive::new()
@@ -539,6 +597,9 @@ fn tune(socket: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&keepalive);
     #[cfg(target_os = "linux")]
     let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
+    if let Err(e) = sock.set_send_buffer_size(send_buffer) {
+        debug!(error = %e, "cannot set the peer stream's send buffer");
+    }
 }
 
 #[cfg(test)]
@@ -566,13 +627,53 @@ mod tests {
             relay: HashSet::new(),
             any: true,
         };
-        Streams::new(local.to_string(), vec![7; 96], admission, 16, engine, links)
+        Streams::new(
+            local.to_string(),
+            vec![7; 96],
+            admission,
+            16,
+            engine,
+            links,
+            MIN_SEND_BUFFER,
+        )
     }
 
     fn claim(s: &Streams, conn: u64, dialed: bool, now: Instant) -> (Claim, watch::Receiver<bool>) {
         let (w, _) = mpsc::channel(1);
         let (c, rx) = watch::channel(false);
-        (s.claim(conn, "off1a", dialed, w, c, now), rx)
+        (s.claim(conn, "off1a", dialed, Writer::new(w), c, now), rx)
+    }
+
+    #[test]
+    fn the_backlog_counts_bytes_in_the_write_queue() {
+        let s = table("off1b");
+        let (w, mut rx) = mpsc::channel(2);
+        let (c, _closed) = watch::channel(false);
+        let writer = Writer::new(w);
+        let queued = writer.queued.clone();
+        assert_eq!(
+            s.claim(1, "off1a", false, writer, c, Instant::now()),
+            Claim::Announce
+        );
+        assert_eq!(s.backlog("off1a"), 0);
+        assert!(s.send("off1a", vec![0; 300]));
+        assert!(s.send("off1a", vec![0; 200]));
+        assert_eq!(s.backlog("off1a"), 500);
+        // A full queue refuses the body and does not count it.
+        assert!(!s.send("off1a", vec![0; 100]));
+        assert_eq!(s.backlog("off1a"), 500);
+        // The writer task takes one off and writes it.
+        let body = rx.try_recv().expect("queued body");
+        queued.fetch_sub(body.len(), Ordering::Relaxed);
+        assert_eq!(s.backlog("off1a"), 200);
+        assert_eq!(s.backlog("off1c"), 0);
+    }
+
+    #[test]
+    fn the_send_buffer_follows_the_budget() {
+        assert_eq!(send_buffer_for(16_000), 4_000);
+        assert_eq!(send_buffer_for(256), MIN_SEND_BUFFER);
+        assert_eq!(send_buffer_for(u64::MAX), 1 << 20);
     }
 
     #[test]
@@ -677,7 +778,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let at = listener.local_addr().expect("addr");
         let c = TcpStream::connect(at).await.expect("connect");
-        tune(&c);
+        tune(&c, MIN_SEND_BUFFER);
         let t = socket2::SockRef::from(&c)
             .tcp_user_timeout()
             .expect("read option");

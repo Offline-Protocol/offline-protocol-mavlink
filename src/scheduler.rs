@@ -94,7 +94,18 @@ pub struct QueueStats {
     pub bytes_out: u64,
     /// Latest-class frames refused because the table was full.
     pub keys_refused: u64,
+    /// Flushes that held telemetry back because the peer stream was
+    /// backlogged (see [`BACKLOG_HOLD_BYTES`]).
+    pub backlogged: u64,
 }
+
+/// While more than this many bytes wait in a peer stream's write queue,
+/// latest-class telemetry stays here, where a newer value still replaces an
+/// older one, and only reliable frames (commands, acknowledgements, the
+/// mission, parameters, STATUSTEXT) are handed on. On a link slower than
+/// the budget this keeps the queue in front of a command short, and the
+/// telemetry that does go is the newest.
+pub const BACKLOG_HOLD_BYTES: usize = 2048;
 
 /// Most latest-class values waiting per peer.
 pub const MAX_LATEST_KEYS: usize = 4096;
@@ -225,7 +236,25 @@ impl PeerQueue {
     /// that: a receiver discards a signed frame whose timestamp is not newer
     /// than the last one it accepted from the same sender.
     pub fn poll(&mut self, now: Instant, policy: &Policy) -> Vec<Batch> {
+        self.poll_paced(now, policy, true)
+    }
+
+    /// [`poll`](Self::poll), but with `latest_allowed` false only reliable
+    /// frames are taken (and a heartbeat overtaken by them, as usual):
+    /// latest-class values keep waiting, and keep being replaced by newer
+    /// ones. The budget does not build up meanwhile, so telemetry does not
+    /// leave in a burst once the stream has room again.
+    pub fn poll_paced(
+        &mut self,
+        now: Instant,
+        policy: &Policy,
+        latest_allowed: bool,
+    ) -> Vec<Batch> {
         self.refill(now);
+        if !latest_allowed && !self.latest.is_empty() {
+            self.stats.backlogged += 1;
+            self.tokens = self.tokens.min(0.0);
+        }
 
         // (arrival seq, reliable?, critical, bytes)
         let mut taken: Vec<(u64, bool, bool, Vec<u8>)> = Vec::new();
@@ -246,7 +275,7 @@ impl PeerQueue {
             .retain(|_, p| now.saturating_duration_since(p.at) <= max_age);
         self.stats.expired += (before - self.latest.len()) as u64;
 
-        if self.tokens > 0.0 && !self.latest.is_empty() {
+        if latest_allowed && self.tokens > 0.0 && !self.latest.is_empty() {
             // Due keys: checked message ids before unchecked ones (which is
             // what noise parses as), then the one waiting longest first.
             // `None` (never sent) sorts before every time.
@@ -389,6 +418,52 @@ mod tests {
 
     fn policy() -> Policy {
         Policy::new(2.0, 1.0, true)
+    }
+
+    #[test]
+    fn a_backlogged_stream_gets_commands_and_later_only_the_newest_telemetry() {
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        let step = Duration::from_millis(50);
+        let mut now = t0;
+        // Two seconds of a backlogged stream: ATTITUDE replaced every flush,
+        // 20 other telemetry keys, a command every 500 ms.
+        for i in 0..40u8 {
+            now += step;
+            q.push_latest(key(30), vec![30, i], now);
+            if i == 0 {
+                for k in 0..20u32 {
+                    q.push_latest(key(100 + k), vec![1; 100], now);
+                }
+            }
+            if i % 10 == 0 {
+                q.push_reliable(vec![76, i], true);
+            }
+            let out = q.poll_paced(now, &policy(), false);
+            assert!(
+                out.iter().all(|b| b.kind == Kind::Reliable),
+                "telemetry left while backlogged"
+            );
+            if i % 10 == 0 {
+                assert_eq!(out.len(), 1, "the command waited");
+            }
+        }
+        assert!(q.stats.backlogged >= 36);
+        // The stream has room again: the newest ATTITUDE goes, not a burst
+        // of everything the budget would have saved up meanwhile.
+        now += step;
+        let out = q.poll_paced(now, &policy(), true);
+        let frames: Vec<&Vec<u8>> = out.iter().flat_map(|b| b.frames.iter()).collect();
+        assert!(
+            frames.iter().any(|f| f[0] == 30 && f[1] == 39),
+            "not the newest ATTITUDE: {frames:?}"
+        );
+        assert!(!frames.iter().any(|f| f[0] == 30 && f[1] < 39));
+        let bytes: usize = frames.iter().map(|f| f.len()).sum();
+        assert!(
+            bytes <= 600,
+            "{bytes} bytes in one flush after the backlog cleared"
+        );
     }
 
     #[test]
