@@ -286,6 +286,10 @@ Example files: [examples/drone.toml](examples/drone.toml),
 
 ## Limits
 
+- **Storage speed.** The SDK flushes its state to `data_dir` on the thread
+  that moves every message, so slow storage stalls traffic both ways. Use
+  an SSD, eMMC or a high-endurance SD card (see docs/INTEGRATION.md,
+  Storage for data_dir); the bridge warns when it happens.
 - **Bandwidth.** Over an IP link the bridge sends at most
   `traffic.max_bytes_per_sec` per peer (16,000 bytes/s by default, counting
   an estimate of encryption and framing overhead). If the mesh path to a
@@ -325,6 +329,12 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **Peers.** At most 16 peer streams per bridge (12 inbound, 4 from one IP).
 - **Local clients.** A `udp-server` endpoint sends to at most 32 client
   addresses, a `tcp-server` endpoint holds at most 16 clients.
+- **A flooded UDP endpoint loses datagrams in the kernel.** If anything
+  else sends heavily to the UDP port your vehicle or ground station uses,
+  the socket's receive buffer fills and the kernel drops datagrams before
+  the bridge reads them, the vehicle's included (CI saw about 14,000 drops
+  in 30 s of fuzzing one port). Give each vehicle and ground station its
+  own endpoint, or use TCP or serial for the vehicle.
 - **Restarts.** After either bridge restarts, telemetry is back within a
   few seconds (measured in CI, below). Commands the SDK stored for a bridge
   that was down are delivered when it is back, unless they expired.

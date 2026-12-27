@@ -306,7 +306,15 @@ A frame is dropped, and counted, when:
 - its class is `drop` (counter `policy_dropped`);
 - it is latest-class and a newer value for the same key arrives before it
   is sent (`coalesced`), or it waits longer than `telemetry_max_age_ms`
-  (`expired`), or its rate is 0;
+  (`expired`), or its rate is 0. Telemetry also waits (`backlogged`)
+  while more than about one second of the budget (at least 4 KB) is on its
+  way to the peer and not yet acknowledged, or, on Linux, while data in
+  flight waits more than 300 ms in queues along the path (the stream's
+  smoothed round trip above its minimum, from `TCP_INFO`). So on a link
+  slower than the budget the queue builds in the bridge, where newer values
+  still replace older ones, instead of in a radio's queue in front of the
+  next command. The newest values still go about once a second (at most
+  320 bytes);
 - the peer's reliable queue holds `reliable_queue_frames` already: the
   oldest reliable frame is dropped (`reliable_overflow`);
 - a reliable frame is not delivered before `command_ttl_ms` (the SDK drops

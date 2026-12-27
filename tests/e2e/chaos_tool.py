@@ -36,6 +36,8 @@ CMD_BASE = 40000
 # Frames sent within this long of the receiving program's start are not
 # owed: it may not have been listening yet.
 JOIN_S = 1.0
+# Frames sent this soon before a declared outage are not owed (see excused).
+OUTAGE_LEAD_S = 1.0
 
 
 def log(*a):
@@ -383,8 +385,11 @@ def check(args):
         failures.append(msg)
 
     def excused(t):
-        # Inside a declared outage, or within the recovery allowance after it.
-        return any(s <= t <= e + args.recovery for _, s, e in windows)
+        # Inside a declared outage, within the recovery allowance after it,
+        # or less than OUTAGE_LEAD_S before it: a command sent 40 ms before
+        # the link went dark was lost with it in one CI run (its ack needed
+        # 100 ms, and a 30 s outage outlasts the 15 s command TTL).
+        return any(s - OUTAGE_LEAD_S <= t <= e + args.recovery for _, s, e in windows)
 
     owed_ticks, owed_cmds, vehicle_rejects = {}, {}, {}
 

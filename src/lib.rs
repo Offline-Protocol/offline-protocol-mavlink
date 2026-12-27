@@ -3,7 +3,8 @@
 //!
 //! See README.md and docs/ARCHITECTURE.md.
 
-#![forbid(unsafe_code)]
+// One audited exception: mesh::streams::sample reads TCP_INFO (Linux).
+#![deny(unsafe_code)]
 
 pub mod bridge;
 pub mod clock;
