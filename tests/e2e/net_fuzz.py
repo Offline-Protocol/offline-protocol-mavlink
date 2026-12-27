@@ -13,9 +13,12 @@ mesh       hostile peer streams against a bridge's mesh.listen port:
            connect and close, random bytes, a zero length, a length above
            the 1 MiB ceiling, a large body dripped slowly, a preamble that
            does not verify, and idle connections that never send one.
-replay     reads a bridge's identity assertion from its own mesh.listen
-           port (a bridge sends it to anyone who connects) and presents it
-           to another bridge, as an attacker on the network could.
+sniff      copies the identity assertion a bridge sends when it dials off
+           the wire (root, AF_PACKET), as anyone on the network could.
+replay     checks a listening bridge sends nothing to a dialer that proved
+           nothing (so its assertion cannot be copied that way), then
+           presents a copied assertion to another bridge once a second, as
+           an attacker on the network could.
 
 Exits non-zero only when a check of its own fails; whether the bridges
 survived is checked by chaos.sh.
@@ -275,32 +278,72 @@ def mesh(args):
     log("PASS mesh")
 
 
-def read_assertion(source):
-    """The first frame a bridge sends on a new stream: its identity assertion."""
+def sniff(args):
+    """Copy the identity assertion a bridge sends when it dials, off the wire
+    (needs root: an AF_PACKET socket on the interface)."""
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+    s.bind((args.iface, 0))
+    s.settimeout(1.0)
+    dst_ip = socket.inet_aton(args.dst)
+    flows = {}
+    end = time.time() + args.seconds
+    while time.time() < end:
+        try:
+            pkt = s.recv(65536)
+        except socket.timeout:
+            continue
+        if len(pkt) < 34 or pkt[12:14] != b"\x08\x00":
+            continue
+        ip = pkt[14:]
+        ihl = (ip[0] & 0x0F) * 4
+        if ip[9] != 6 or ip[16:20] != dst_ip:
+            continue
+        tcp = ip[ihl:]
+        sport, dport = struct.unpack(">HH", tcp[:4])
+        if dport != args.dport:
+            continue
+        total = struct.unpack(">H", ip[2:4])[0]
+        payload = tcp[(tcp[12] >> 4) * 4: total - ihl]
+        if not payload:
+            continue
+        buf = flows.get(sport, b"") + payload
+        flows[sport] = buf
+        if len(buf) >= 4:
+            n = struct.unpack(">I", buf[:4])[0]
+            if 96 <= n <= 4096 and len(buf) >= 4 + n:
+                with open(args.out, "wb") as f:
+                    f.write(buf[4:4 + n])
+                log("copied a %d-byte identity assertion off the wire (%s:%d to %s:%d)" % (
+                    n, socket.inet_ntoa(ip[12:16]), sport, args.dst, dport))
+                return
+    log("FAIL: no identity assertion seen on %s within %.0f s" % (args.iface, args.seconds))
+    sys.exit(1)
+
+
+def listener_keeps_assertion(source):
+    """Connect to a listening bridge and send nothing: it must send nothing."""
     s = socket.create_connection(source, timeout=5)
-    s.settimeout(5)
-    buf = b""
-    while len(buf) < 4:
-        d = s.recv(4 - len(buf))
-        if not d:
-            raise OSError("closed before the preamble")
-        buf += d
-    n = struct.unpack(">I", buf)[0]
-    body = b""
-    while len(body) < n:
-        d = s.recv(n - len(body))
-        if not d:
-            raise OSError("closed inside the preamble")
-        body += d
+    s.settimeout(3)
+    try:
+        d = s.recv(4096)
+    except socket.timeout:
+        d = None
     s.close()
-    return body
+    return not d
 
 
 def replay(args):
-    source = hostport(args.source)
     target = hostport(args.target)
-    assertion = read_assertion(source)
-    log("read a %d-byte identity assertion from %s" % (len(assertion), args.source))
+    if args.source:
+        source = hostport(args.source)
+        if listener_keeps_assertion(source):
+            log("%s sent nothing to a dialer that proved nothing" % args.source)
+        else:
+            log("FAIL: %s sent bytes (its identity assertion) to a dialer that proved nothing" % args.source)
+            sys.exit(1)
+    with open(args.assertion_file, "rb") as f:
+        assertion = f.read()
+    log("presenting a copied %d-byte identity assertion to %s" % (len(assertion), args.target))
     end = time.time() + args.seconds
     held = []
     tries = 0
@@ -350,12 +393,20 @@ def main():
     m.add_argument("--target", required=True)
     m.add_argument("--seconds", type=float, default=45)
     r = sub.add_parser("replay")
-    r.add_argument("--source", required=True, help="a bridge's mesh.listen to read its assertion from")
+    r.add_argument("--source", help="a bridge's mesh.listen that must not hand out its assertion")
+    r.add_argument("--assertion-file", required=True, help="the copied assertion (from sniff)")
     r.add_argument("--target", required=True, help="the bridge to present it to")
     r.add_argument("--seconds", type=float, default=40)
     r.add_argument("--interval", type=float, default=1.0)
+    sn = sub.add_parser("sniff")
+    sn.add_argument("--iface", required=True)
+    sn.add_argument("--dst", required=True, help="the address the bridge dials")
+    sn.add_argument("--dport", type=int, required=True)
+    sn.add_argument("--out", required=True)
+    sn.add_argument("--seconds", type=float, default=60)
     args = ap.parse_args()
-    {"crowd": crowd, "endpoints": endpoints, "mesh": mesh, "replay": replay}[args.cmd](args)
+    {"crowd": crowd, "endpoints": endpoints, "mesh": mesh, "replay": replay,
+     "sniff": sniff}[args.cmd](args)
 
 
 if __name__ == "__main__":

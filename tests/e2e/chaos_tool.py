@@ -21,6 +21,7 @@ check     reads the recordings and fails the run if a promise was broken.
 Every option is in --help.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,39 @@ def connect(mavutil, url, sysid, compid):
     return mavutil.mavlink_connection(url, source_system=sysid, source_component=compid)
 
 
+def watch_signing(m, sink):
+    """Sort the signed frames pymavlink rejects into the two reasons that
+    matter: a signature that does not verify (the frame was changed on the
+    way: signing is broken) and a timestamp not newer than one already
+    accepted from that sender (the frame came after a newer one, or twice).
+    `sink(reason, msgid, n)` gets each rejection; `n` is the tick or command
+    number when the frame is one of ours."""
+    mav = m.mav
+    orig = mav.check_signature
+
+    def check(msgbuf, src_system, src_component):
+        ok = orig(msgbuf, src_system, src_component)
+        if not ok:
+            h = hashlib.sha256()
+            h.update(mav.signing.secret_key)
+            h.update(bytes(msgbuf[:-6]))
+            reason = "bad_signature" if h.digest()[:6] != bytes(msgbuf[-6:]) else "old_timestamp"
+            msgid = msgbuf[7] | (msgbuf[8] << 8) | (msgbuf[9] << 16)
+            payload = bytes(msgbuf[10:10 + msgbuf[1]])
+            n = None
+            if msgid == 253:  # STATUSTEXT
+                mt = re.search(rb"tick (\d+)", payload)
+                n = int(mt.group(1)) if mt else None
+            elif msgid in (76, 77):  # COMMAND_LONG, COMMAND_ACK
+                at = 28 if msgid == 76 else 0
+                body = payload + bytes(32)
+                n = struct.unpack("<H", body[at:at + 2])[0] - CMD_BASE
+            sink(reason, msgid, n)
+        return ok
+
+    mav.check_signature = check
+
+
 def stopper():
     stop = []
     signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
@@ -72,11 +106,13 @@ def vehicle(args):
     M = mavutil.mavlink
     stop = stopper()
     m = connect(mavutil, args.url, args.sysid, 1)
-    if args.signing:
-        m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
     seen = {}
     stats = {"sysid": args.sysid, "commands": 0, "duplicate_commands": 0, "ticks_sent": 0,
-             "attitude_sent": 0, "foreign_commands": 0}
+             "attitude_sent": 0, "foreign_commands": 0, "sig_rejects": []}
+    if args.signing:
+        m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
+        watch_signing(m, lambda reason, msgid, n: stats["sig_rejects"].append(
+            {"t": round(time.time(), 3), "reason": reason, "msgid": msgid, "n": n}))
     last_hb = last_tick = last_save = 0.0
     next_att = time.time()
     att_dt = 1.0 / args.attitude_hz if args.attitude_hz > 0 else None
@@ -157,14 +193,16 @@ def gcs(args):
     M = mavutil.mavlink
     stop = stopper()
     m = connect(mavutil, args.url, args.sysid, 190)
-    if args.signing:
-        m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
     targets = [int(t) for t in args.targets.split(",")]
     out = open(args.events, "a", buffering=1)
 
     def ev(**kw):
         kw["t"] = round(time.time(), 3)
         out.write(json.dumps(kw) + "\n")
+
+    if args.signing:
+        m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
+        watch_signing(m, lambda reason, msgid, n: ev(ev="sigreject", reason=reason, msgid=msgid, n=n))
 
     last_hb = last_cmd = last_sig = 0.0
     seq = args.first_command
@@ -452,8 +490,20 @@ def check(args):
                 fail("vehicle %d executed %d commands twice" % (v, s["duplicate_commands"]))
             if args.no_foreign and s.get("foreign_commands"):
                 fail("vehicle %d received %d commands addressed to another vehicle" % (v, s["foreign_commands"]))
-            if s.get("badsig"):
-                fail("vehicle %d rejected %d signed frames" % (v, s["badsig"]))
+            rej = s.get("sig_rejects", [])
+            bad = [x for x in rej if x["reason"] == "bad_signature"]
+            old = [x for x in rej if x["reason"] == "old_timestamp"]
+            r["vehicle_sig_bad"] = len(bad)
+            r["vehicle_sig_old"] = len(old)
+            if old:
+                r["vehicle_sig_old_frames"] = [(x["msgid"], x["n"]) for x in old[:20]]
+            if bad:
+                fail("vehicle %d: %d signed frames arrived with a signature that does not verify" % (v, len(bad)))
+            if len(old) > args.max_old_sig:
+                fail("vehicle %d rejected %d signed frames as older than one already accepted (limit %d): %s" % (
+                    v, len(old), args.max_old_sig, [(x["msgid"], x["n"]) for x in old[:10]]))
+            if s.get("badsig", 0) > len(rej):
+                fail("vehicle %d rejected %d signed frames for other reasons" % (v, s["badsig"] - len(rej)))
             if args.signing and not s.get("goodsig"):
                 fail("vehicle %d verified no signed frames" % v)
             r["vehicle_goodsig"] = s.get("goodsig")
@@ -466,8 +516,20 @@ def check(args):
         else:
             report["gcs_goodsig"] = sig[-1]["good"]
             report["gcs_badsig"] = sig[-1]["bad"]
-            if sig[-1]["bad"]:
-                fail("the ground station rejected %d signed frames" % sig[-1]["bad"])
+            rej = [e for e in evs if e["ev"] == "sigreject"]
+            bad = [e for e in rej if e["reason"] == "bad_signature"]
+            old = [e for e in rej if e["reason"] == "old_timestamp"]
+            report["gcs_sig_bad"] = len(bad)
+            report["gcs_sig_old"] = len(old)
+            if old:
+                report["gcs_sig_old_frames"] = [(e["msgid"], e["n"]) for e in old[:20]]
+            if bad:
+                fail("the ground station got %d signed frames whose signature does not verify" % len(bad))
+            if len(old) > args.max_old_sig:
+                fail("the ground station rejected %d signed frames as older than one already accepted (limit %d): %s" % (
+                    len(old), args.max_old_sig, [(e["msgid"], e["n"]) for e in old[:10]]))
+            if sig[-1]["bad"] > len(rej):
+                fail("the ground station rejected %d signed frames for other reasons" % (sig[-1]["bad"] - len(rej)))
             if not sig[-1]["good"]:
                 fail("the ground station verified no signed frames")
     # Resources.
@@ -580,6 +642,9 @@ def main():
     c.add_argument("--bridge-logs")
     c.add_argument("--report")
     c.add_argument("--signing", action="store_true")
+    c.add_argument("--max-old-sig", type=int, default=0,
+                   help="signed frames each receiver may reject as older than one it already accepted "
+                        "(they arrived after a newer frame); a signature that does not verify always fails")
     c.add_argument("--ticks", action="store_true")
     c.add_argument("--no-foreign", action="store_true")
     c.add_argument("--first-command", type=int, default=0)

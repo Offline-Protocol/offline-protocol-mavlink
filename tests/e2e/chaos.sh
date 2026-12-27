@@ -19,7 +19,10 @@
 #   skew-ahead-50m        vehicle bridge clock 50 minutes ahead (libfaketime)
 #   skew-behind-50m       50 minutes behind
 #   skew-ahead-3h         3 hours ahead (past the SDK's 1 h key package margin)
-#   skew-behind-3d        3 days behind
+#   skew-behind-3d        3 days behind at start (sessions cannot form: the
+#                         SDK's key packages are not valid yet by that
+#                         clock), then set right after 60 s, as when GPS time
+#                         arrives; the link must come up within 60 s of that
 #   clockjump             vehicle bridge clock jumps 30 s back, then 10 min
 #                         forward, while the bridges run
 # Traffic scenarios:
@@ -30,9 +33,10 @@
 #                         oversized datagrams on the ground bridge
 #   fuzz                  random and mutated bytes into every endpoint and
 #                         the peer-stream port (tests/e2e/net_fuzz.py)
-#   replay                the ground bridge's identity assertion, read from
-#                         its own listen port, presented to the vehicle
-#                         bridge once a second for 40 s by someone else
+#   replay                the ground bridge's listen port must not hand out
+#                         its identity assertion; the one it sends when it
+#                         dials is copied off the wire and presented to the
+#                         vehicle bridge once a second for 40 s
 #
 # Every scenario checks: no STATUSTEXT, COMMAND_ACK or command delivered
 # twice; no signed frame rejected; resident memory under 150 MB and open
@@ -159,7 +163,10 @@ case "$SCENARIO" in
   skew-ahead-50m) AIR_WRAP=(env FAKETIME_DONT_FAKE_MONOTONIC=1 faketime -f "+50m") ;;
   skew-behind-50m) AIR_WRAP=(env FAKETIME_DONT_FAKE_MONOTONIC=1 faketime -f "-50m") ;;
   skew-ahead-3h) AIR_WRAP=(env FAKETIME_DONT_FAKE_MONOTONIC=1 faketime -f "+3h") ;;
-  skew-behind-3d) AIR_WRAP=(env FAKETIME_DONT_FAKE_MONOTONIC=1 faketime -f "-3d") ;;
+  skew-behind-3d)
+    echo "-3d" > "$WORK/faketime.rc"
+    AIR_WRAP=(env "LD_PRELOAD=$FAKELIB" "FAKETIME_TIMESTAMP_FILE=$WORK/faketime.rc"
+              FAKETIME_DONT_FAKE_MONOTONIC=1 FAKETIME_CACHE_DURATION=1) ;;
   clockjump)
     echo "+0" > "$WORK/faketime.rc"
     AIR_WRAP=(env "LD_PRELOAD=$FAKELIB" "FAKETIME_TIMESTAMP_FILE=$WORK/faketime.rc"
@@ -169,6 +176,15 @@ esac
 SIGN=(--signing); V1=()
 if [ "$SCENARIO" = "v1" ]; then SIGN=(); V1=(--v1); fi
 
+if [ "$SCENARIO" = "replay" ]; then
+  # Copy the assertion the ground bridge sends when it dials the vehicle
+  # bridge, as anyone on the network could.
+  sudo ip netns exec ground "$PY" "$HERE/net_fuzz.py" sniff --iface veth-ground --dst 10.42.0.2 \
+      --dport 14600 --out "$WORK/ground.assertion" --seconds 60 > "$WORK/sniff.log" 2>&1 &
+  echo $! > "$WORK/sniff.pid"
+  sleep 1
+fi
+START=$(now)
 start air bridge-air "${AIR_WRAP[@]}" "$BIN" run -c "$WORK/air.toml"
 start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"
 "$PY" "$TOOL" monitor --match "air=$BIN run -c $WORK/air.toml" --match "ground=$BIN run -c $WORK/ground.toml" \
@@ -187,7 +203,9 @@ wait_hb() { # timeout
   done
   return 1
 }
-if ! wait_hb 60; then
+if [ "$SCENARIO" = "skew-behind-3d" ]; then
+  : # nothing is expected to flow until the clock is set right
+elif ! wait_hb 60; then
   echo "no HEARTBEAT reached the ground station within 60 s"
   NO_LINK=1
 fi
@@ -201,9 +219,11 @@ case "$SCENARIO" in
   loss50)   netem loss 50%; T0=$(now); sleep 90; netem_clear; T1=$(now)
             # Over TCP at 50% loss in both directions nothing is promised
             # except no harm: no duplicates, no rejected signatures, bounded
-            # memory, and the link back within 60 s of the loss ending.
+            # memory, and the link back soon after the loss ends. Ticks and
+            # commands from after it are owed in full.
             mark loss50 "$T0" "$T1"
-            CHECK=(--recovery 60 --min-tick-ratio 0 --min-ack-ratio 0) ;;
+            sleep 60
+            CHECK=(--recovery "${LOSS50_RECOVERY_S:-30}" --settle 20) ;;
   delay300) netem delay 300ms 100ms distribution normal; sleep 90; netem_clear; CHECK=(--max-hb-gap 5 --max-ack-median-ms 2500) ;;
   reorder)  netem delay 50ms reorder 25% 50%; sleep 90; netem_clear; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
   duplicate) netem duplicate 25%; sleep 90; netem_clear; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
@@ -219,14 +239,33 @@ case "$SCENARIO" in
             T0=$(now); stop_bridge ground KILL; sleep 3
             start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"; T1=$(now); mark kill_ground "$T0" "$T1"
             sleep 40
-            CHECK=(--recovery 30) ;;
+            # A bridge killed with frames in flight resends them when it
+            # comes back (the SDK stored them), after newer frames from the
+            # same sender were delivered, so a signing receiver rejects them
+            # as older. They were sent inside the kill window and are not
+            # owed; a handful per kill is expected. A signature that does not
+            # verify still fails the run.
+            CHECK=(--recovery 30 --max-old-sig "${KILL_MAX_OLD_SIG:-20}") ;;
   skew-ahead-50m|skew-behind-50m) sleep 60; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
-  skew-ahead-3h|skew-behind-3d) sleep 60; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
+  skew-ahead-3h) sleep 60; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
+  skew-behind-3d) sleep 50
+            if grep -q '"ev": "hb"' "$EV"; then echo "note: MAVLink flowed with the clock 3 days behind"; fi
+            grep -h -m1 "validity window" "$WORK/bridge-air.log" "$WORK/bridge-ground.log" | cut -c1-200 || true
+            echo "+0" > "$WORK/faketime.rc"; T1=$(now); echo "vehicle bridge clock: set right at $T1"
+            mark skew3d "$START" "$T1"
+            sleep 60
+            CHECK=(--recovery "${SKEW_RECOVERY_S:-60}" --settle 20 --max-ack-median-ms 1500) ;;
   clockjump) sleep 20
             echo "-30s" > "$WORK/faketime.rc"; echo "vehicle bridge clock: 30 s back at $(now)"
             sleep 40
-            echo "+10m" > "$WORK/faketime.rc"; echo "vehicle bridge clock: 10 min forward at $(now)"
-            sleep 40
+            T0=$(now); echo "+10m" > "$WORK/faketime.rc"; echo "vehicle bridge clock: 10 min forward at $T0"
+            # A command already on its way when the receiving bridge's clock
+            # jumps forward past its expiry is dropped by that bridge's SDK:
+            # the sender cannot know about the jump until the next batch
+            # from it (docs/TROUBLESHOOTING.md). Commands sent in the 2 s
+            # after the jump are not owed; everything else is.
+            sleep 2; mark jump_forward "$T0" "$(now)"
+            sleep 38
             CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
   v1)       sleep 60; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
   flood)    in_ns air "$PY" "$TOOL" blast --url 127.0.0.1:14551 --rate "${FLOOD_RATE:-20000}" --seconds 60 \
@@ -250,8 +289,11 @@ case "$SCENARIO" in
             # The real ground station keeps working throughout; the fuzzers
             # do not hold the peer stream's port long enough to matter.
             CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
-  replay)   in_ns ground "$PY" "$HERE/net_fuzz.py" replay --source 10.42.0.1:14600 --target 10.42.0.2:14600 \
-                --seconds 40 > "$WORK/replay.log" 2>&1 || { cat "$WORK/replay.log"; exit 1; }
+  replay)   wait "$(cat "$WORK/sniff.pid")" || { cat "$WORK/sniff.log"; exit 1; }
+            rm -f "$WORK/sniff.pid"; cat "$WORK/sniff.log"
+            in_ns ground "$PY" "$HERE/net_fuzz.py" replay --source 10.42.0.1:14600 --target 10.42.0.2:14600 \
+                --assertion-file "$WORK/ground.assertion" --seconds 40 > "$WORK/replay.log" 2>&1 \
+                || { cat "$WORK/replay.log"; exit 1; }
             cat "$WORK/replay.log"
             sleep 10
             # Someone who copied an assertion must not take over or break
