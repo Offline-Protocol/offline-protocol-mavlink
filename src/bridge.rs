@@ -448,13 +448,17 @@ pub async fn run(config: Config) -> Result<()> {
             Some(out) = out_rx.recv() => {
                 let now = Instant::now();
                 match out {
-                    Output::Inbound { from, content } => state.on_mesh(from, &content, now),
+                    Output::Inbound { from, content } => {
+                        streams.vouch(&from);
+                        state.on_mesh(from, &content, now)
+                    }
                     Output::Wire { to, body } => {
                         if !streams.send(&to, body) {
                             debug!(peer = %to, "no stream holds this address; body dropped");
                         }
                     }
                     Output::SessionReady(p) => {
+                        streams.vouch(&p);
                         debug!(peer = %p, "session ready");
                     }
                     Output::SendFailed { peer, reason } => {

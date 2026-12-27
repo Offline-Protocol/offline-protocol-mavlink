@@ -10,6 +10,19 @@
 //! opened by the lower address is kept (the rule every SDK implementation
 //! that dials over a LAN uses), and of two opened by the same side, the
 //! newer. A stream refused or superseded is never reported lost.
+//!
+//! The assertion is static and replayable (the SDK says so), so it proves
+//! that the peer once held the key, not that it is the peer. Two rules keep
+//! a copied assertion from breaking a working link:
+//!
+//! - A listener sends its assertion only after the dialer's has verified and
+//!   been admitted, so connecting to a listening port does not hand it out.
+//! - Once a stream has held its address for [`RACE`], and while the engine
+//!   keeps accepting authenticated messages from that address
+//!   ([`Streams::vouch`], at least once every [`LIVE`]), no new stream can
+//!   replace it. A held stream that has carried nothing authenticated for
+//!   [`LIVE`] (a half-open socket after the peer moved, say) is replaced as
+//!   before.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -79,6 +92,11 @@ struct Held {
     dialed: bool,
     writer: mpsc::Sender<Vec<u8>>,
     close: watch::Sender<bool>,
+    /// When this stream claimed the address.
+    since: Instant,
+    /// When authenticated traffic from the address last arrived while this
+    /// stream held it.
+    vouched: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -210,12 +228,19 @@ impl Streams {
         Some(id)
     }
 
-    /// Notes that authenticated traffic from `address` arrived (stub).
+    /// Notes that the engine accepted authenticated traffic from `address`
+    /// (an MLS message only its key could have sent), so the stream holding
+    /// it is the real peer's.
     pub fn vouch(&self, address: &str) {
         self.vouch_at(address, Instant::now());
     }
 
-    fn vouch_at(&self, _address: &str, _now: Instant) {}
+    fn vouch_at(&self, address: &str, now: Instant) {
+        let mut t = self.inner.table.lock().expect("stream table");
+        if let Some(h) = t.by_address.get_mut(address) {
+            h.vouched = Some(now);
+        }
+    }
 
     fn claim(
         &self,
@@ -224,7 +249,7 @@ impl Streams {
         dialed: bool,
         writer: mpsc::Sender<Vec<u8>>,
         close: watch::Sender<bool>,
-        _now: Instant,
+        now: Instant,
     ) -> Claim {
         if address == self.inner.local {
             return Claim::Refused("the stream proves this bridge's own address");
@@ -238,6 +263,8 @@ impl Streams {
             dialed,
             writer,
             close,
+            since: now,
+            vouched: None,
         };
         match t.by_address.get(address) {
             None => {
@@ -245,7 +272,17 @@ impl Streams {
                 Claim::Announce
             }
             Some(old) => {
-                if prefer_new(&self.inner.local, address, old.dialed, dialed) {
+                // The identity assertion is static and replayable, so a new
+                // stream proving the address may be someone who copied it.
+                // Once the race window is over, a stream that is carrying
+                // authenticated traffic is kept.
+                let live = now.saturating_duration_since(old.since) >= RACE
+                    && old
+                        .vouched
+                        .is_some_and(|v| now.saturating_duration_since(v) < LIVE);
+                if live {
+                    Claim::Refused("a live stream already holds this address")
+                } else if prefer_new(&self.inner.local, address, old.dialed, dialed) {
                     let old = t
                         .by_address
                         .insert(address.to_string(), held)
@@ -300,7 +337,21 @@ impl Streams {
         };
         let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
         let (close_tx, mut close_rx) = watch::channel(false);
+        // The dialer sends its assertion at once. The listener sends its own
+        // only after the dialer's has verified and been admitted, so whoever
+        // connects to a listening port cannot copy the listener's assertion
+        // to present elsewhere.
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut go_tx = if dialed {
+            let _ = go_tx.send(());
+            None
+        } else {
+            Some(go_tx)
+        };
         let writer = tokio::spawn(async move {
+            if go_rx.await.is_err() {
+                return;
+            }
             if wr.write_all(&preamble).await.is_err() {
                 return;
             }
@@ -353,12 +404,18 @@ impl Streams {
                             Instant::now(),
                         ) {
                             Claim::Announce => {
+                                if let Some(go) = go_tx.take() {
+                                    let _ = go.send(());
+                                }
                                 info!(peer = %address, %remote, dialed, "peer stream up");
                                 let _ = self.inner.engine.send(Command::StreamUp(address.clone()));
                                 let _ = self.inner.links.send(LinkEvent::Up(address.clone()));
                                 announced = Some(address);
                             }
                             Claim::Superseded => {
+                                if let Some(go) = go_tx.take() {
+                                    let _ = go.send(());
+                                }
                                 debug!(peer = %address, %remote, "peer stream replaced an older one");
                                 announced = Some(address);
                             }
