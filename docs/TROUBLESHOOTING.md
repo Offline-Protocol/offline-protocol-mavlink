@@ -168,16 +168,18 @@ could measure.
   can take it. `coalesced` rising is normal; `expired` rising means the
   budget is too small for the rates you asked for.
 - **Telemetry thins out on a slow or lossy link, `backlogged` rising.**
-  The link carries less than the budget. While the stream to a peer has
-  more than 2 KB waiting, the bridge sends only commands, acknowledgements,
+  The link carries less than the budget. While more than about one second
+  of the budget (at least 4 KB) is on its way to a peer and not yet
+  acknowledged, the bridge sends only commands, acknowledgements,
   the mission, parameters and STATUSTEXT, and keeps the newest telemetry
   values until there is room, so commands do not wait behind old
   telemetry. This is working as intended; lower `max_bytes_per_sec` toward
   what the link carries if you want steadier telemetry.
-- **Latency grows over minutes.** On Linux the bridge lets the kernel keep
-  at most 4 KB of unsent data per peer stream (`TCP_NOTSENT_LOWAT`) and
-  holds telemetry back when more is waiting, so this should not happen from
-  telemetry. If it does, a reliable backlog is the cause (see the first
+- **Latency grows over minutes.** On Linux the bridge counts data the peer
+  has not acknowledged yet, in flight on the link included, and holds
+  telemetry back when there is too much, so this should not happen from
+  telemetry. On macOS only the bridge's own queue is counted, and a link
+  with a deep queue can still delay commands. If it does happen on Linux, a reliable backlog is the cause (see the first
   item), or the SDK is relaying other traffic through this stream.
 - **`endpoint_overflow` rising.** A local endpoint cannot keep up, usually a
   serial link at a low baud rate receiving more than it can carry. Raise the
@@ -218,7 +220,7 @@ The `peer stats` line, per peer: `linked` (a direct stream is up),
 if behind), `reliable_queued`, `reliable_overflow`, `latest_waiting`, `coalesced`,
 `expired`, `keys_refused` (telemetry from a new sender or message refused
 because the table was full), `backlogged` (flushes that held telemetry back
-because the stream to the peer had more than 2 KB waiting), `overtaken`
+because too much was on its way to the peer, see above), `overtaken`
 (signed telemetry dropped because a newer frame from the same
 sender went first), `frames_out`, `bytes_out`, and on the receiving side `held`
 (reliable batches that arrived early and waited), `skipped` (gaps given up

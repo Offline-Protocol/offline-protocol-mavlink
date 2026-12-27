@@ -95,17 +95,29 @@ pub struct QueueStats {
     /// Latest-class frames refused because the table was full.
     pub keys_refused: u64,
     /// Flushes that held telemetry back because the peer stream was
-    /// backlogged (see [`BACKLOG_HOLD_BYTES`]).
+    /// backlogged (see [`backlog_hold_bytes`]).
     pub backlogged: u64,
 }
 
-/// While more than this many bytes wait in a peer stream's write queue,
-/// latest-class telemetry stays here, where a newer value still replaces an
-/// older one, and only reliable frames (commands, acknowledgements, the
-/// mission, parameters, STATUSTEXT) are handed on. On a link slower than
-/// the budget this keeps the queue in front of a command short, and the
-/// telemetry that does go is the newest.
-pub const BACKLOG_HOLD_BYTES: usize = 2048;
+/// While more than this many bytes are on their way to a peer and not yet
+/// acknowledged (`crate::mesh::streams::Streams::backlog`), latest-class
+/// telemetry stays here, where a newer value still replaces an older one,
+/// and only reliable frames (commands, acknowledgements, the mission,
+/// parameters, STATUSTEXT) are handed on. On a link slower than the budget
+/// this keeps the queue in front of a command short, and the telemetry that
+/// does go is the newest.
+///
+/// About one second of the budget, at least [`MIN_BACKLOG_HOLD_BYTES`]: a
+/// link that carries the budget never has that much unacknowledged unless
+/// its round trip is over a second or so.
+pub fn backlog_hold_bytes(max_bytes_per_sec: u64) -> usize {
+    usize::try_from(max_bytes_per_sec)
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_BACKLOG_HOLD_BYTES, 1 << 20)
+}
+
+/// Smallest [`backlog_hold_bytes`].
+pub const MIN_BACKLOG_HOLD_BYTES: usize = 4096;
 
 /// Most latest-class values waiting per peer.
 pub const MAX_LATEST_KEYS: usize = 4096;
@@ -418,6 +430,13 @@ mod tests {
 
     fn policy() -> Policy {
         Policy::new(2.0, 1.0, true)
+    }
+
+    #[test]
+    fn the_backlog_hold_is_about_a_second_of_the_budget() {
+        assert_eq!(backlog_hold_bytes(16_000), 16_000);
+        assert_eq!(backlog_hold_bytes(1_000), MIN_BACKLOG_HOLD_BYTES);
+        assert_eq!(backlog_hold_bytes(u64::MAX), 1 << 20);
     }
 
     #[test]

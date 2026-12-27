@@ -62,21 +62,20 @@ const RACE: Duration = Duration::from_secs(3);
 const LIVE: Duration = Duration::from_secs(10);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
-/// Most data not yet sent that the kernel keeps for a peer stream (Linux
-/// `TCP_NOTSENT_LOWAT`). By default the kernel buffers seconds of data on a
-/// slow link (22 s in one CI run at 16 kbit/s): telemetry in it can no
-/// longer be replaced by newer values, and commands wait behind it. With
-/// this limit the backlog stays in this bridge's write queue, where
-/// [`Streams::backlog`] sees it and the scheduler holds telemetry back (see
-/// `crate::bridge`). Data in flight is not limited, so throughput and TCP's
-/// loss recovery are unchanged.
-pub const NOTSENT_LOWAT: usize = 4096;
+/// How often a stream's writer re-reads the kernel's unacknowledged byte
+/// count while it is not zero.
+const KERNEL_SAMPLE: Duration = Duration::from_millis(50);
 
-/// A stream's write queue, and how many bytes are in it.
+/// A stream's write queue, and how many bytes are in it and in the kernel.
 #[derive(Clone)]
 struct Writer {
     tx: mpsc::Sender<Vec<u8>>,
+    /// Bytes in the write queue.
     queued: Arc<AtomicUsize>,
+    /// Bytes written to the socket and not yet acknowledged by the peer,
+    /// unsent ones included, as last read by the writer task (Linux; 0
+    /// elsewhere).
+    kernel: Arc<AtomicUsize>,
 }
 
 impl Writer {
@@ -84,6 +83,7 @@ impl Writer {
         Self {
             tx,
             queued: Arc::new(AtomicUsize::new(0)),
+            kernel: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -234,15 +234,20 @@ impl Streams {
         }
     }
 
-    /// Bytes waiting in the write queue of the stream holding `to` (0 if no
-    /// stream holds it). The kernel keeps little unsent data (see
-    /// [`NOTSENT_LOWAT`]), so on a link slower than what is sent, this is
-    /// where the backlog builds.
+    /// Bytes on their way to `to` and not yet acknowledged: in the write
+    /// queue of the stream holding it, and (Linux) written to the socket
+    /// but not acknowledged by the peer, whether still in the kernel or
+    /// in flight in a queue along the path (0 if no stream holds it).
+    ///
+    /// Counting data in flight matters: a radio or shaper with a deep
+    /// queue holds sent packets for seconds without dropping any, so TCP
+    /// keeps sending and the kernel's unsent data stays small (16 kbit/s in
+    /// CI: batches 20 s late while the write queue was nearly empty).
     pub fn backlog(&self, to: &str) -> usize {
         let t = self.inner.table.lock().expect("stream table");
-        t.by_address
-            .get(to)
-            .map_or(0, |h| h.writer.queued.load(Ordering::Relaxed))
+        t.by_address.get(to).map_or(0, |h| {
+            h.writer.queued.load(Ordering::Relaxed) + h.writer.kernel.load(Ordering::Relaxed)
+        })
     }
 
     /// Whether a stream holds `address` now.
@@ -390,6 +395,7 @@ impl Streams {
         let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
         let wtx = Writer::new(wtx);
         let queued = wtx.queued.clone();
+        let kernel = wtx.kernel.clone();
         let (close_tx, mut close_rx) = watch::channel(false);
         // The dialer sends its assertion at once. The listener sends its own
         // only after the dialer's has verified and been admitted, so whoever
@@ -409,17 +415,33 @@ impl Streams {
             if wr.write_all(&preamble).await.is_err() {
                 return;
             }
-            while let Some(body) = wrx.recv().await {
+            loop {
+                // While data is unacknowledged, re-read the count now and
+                // then, so it falls as the peer acknowledges.
+                let body = if kernel.load(Ordering::Relaxed) > 0 {
+                    tokio::select! {
+                        b = wrx.recv() => b,
+                        _ = tokio::time::sleep(KERNEL_SAMPLE) => {
+                            kernel.store(unacknowledged(wr.as_ref()), Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                } else {
+                    wrx.recv().await
+                };
+                let Some(body) = body else { break };
                 let n = body.len();
                 let written = match frame(&body) {
                     Ok(f) => wr.write_all(&f).await.is_ok(),
                     Err(_) => true,
                 };
+                kernel.store(unacknowledged(wr.as_ref()), Ordering::Relaxed);
                 queued.fetch_sub(n, Ordering::Relaxed);
                 if !written {
                     break;
                 }
             }
+            kernel.store(0, Ordering::Relaxed);
             let _ = wr.shutdown().await;
         });
 
@@ -588,36 +610,32 @@ fn tune(socket: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&keepalive);
     #[cfg(target_os = "linux")]
     let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
-    #[cfg(target_os = "linux")]
-    if let Err(e) = set_notsent_lowat(socket, NOTSENT_LOWAT) {
-        debug!(error = %e, "cannot set TCP_NOTSENT_LOWAT on a peer stream");
+}
+
+/// Bytes written to `socket` and not yet acknowledged by the peer, unsent
+/// ones included (`SIOCOUTQ`, which Linux also names `TIOCOUTQ`). Neither
+/// the standard library, tokio, socket2 nor nix offers it; this is the
+/// crate's only `unsafe`. 0 if the call fails.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn unacknowledged(socket: &TcpStream) -> usize {
+    use std::os::fd::AsRawFd;
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: `socket` is borrowed for the whole call, so its descriptor
+    // is open and is a TCP socket; SIOCOUTQ writes one c_int through the
+    // pointer, which points to a live c_int on this stack frame.
+    let rc = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) };
+    if rc == 0 {
+        usize::try_from(bytes).unwrap_or(0)
+    } else {
+        0
     }
 }
 
-/// Sets `TCP_NOTSENT_LOWAT`, which neither the standard library, tokio,
-/// socket2 nor nix offer. This is the crate's only `unsafe`.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn set_notsent_lowat(socket: &TcpStream, bytes: usize) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let value: libc::c_int = bytes.min(i32::MAX as usize) as libc::c_int;
-    // SAFETY: `socket` owns an open TCP socket descriptor for the whole
-    // call; the option value points to a live c_int and the length passed
-    // is its size; setsockopt only reads it.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_NOTSENT_LOWAT,
-            (&value as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+/// Not available: only the write queue counts (see [`Streams::backlog`]).
+#[cfg(not(target_os = "linux"))]
+fn unacknowledged(_socket: &TcpStream) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -677,6 +695,31 @@ mod tests {
         queued.fetch_sub(body.len(), Ordering::Relaxed);
         assert_eq!(s.backlog("off1a"), 200);
         assert_eq!(s.backlog("off1c"), 0);
+    }
+
+    /// Data the peer has not acknowledged is seen, whether in flight or
+    /// still unsent because the peer stopped reading.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unacknowledged_bytes_are_seen_when_the_peer_stops_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let dial = tokio::spawn(async move { TcpStream::connect(at).await.expect("connect") });
+        let (_peer, _) = listener.accept().await.expect("accept");
+        let c = dial.await.expect("dial");
+        assert_eq!(unacknowledged(&c), 0);
+        // The peer never reads: fill its receive window and our send buffer.
+        let chunk = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < (64 << 20) {
+            match c.try_write(&chunk) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("write: {e}"),
+            }
+        }
+        let held = unacknowledged(&c);
+        assert!(held > 0 && held <= sent, "held {held} of {sent} sent");
     }
 
     #[test]

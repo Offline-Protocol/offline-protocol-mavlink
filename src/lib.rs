@@ -3,7 +3,7 @@
 //!
 //! See README.md and docs/ARCHITECTURE.md.
 
-// One audited exception: mesh::streams::set_notsent_lowat (Linux).
+// One audited exception: mesh::streams::unacknowledged (Linux).
 #![deny(unsafe_code)]
 
 pub mod bridge;

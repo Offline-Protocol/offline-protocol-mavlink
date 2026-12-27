@@ -16,7 +16,7 @@ use crate::mesh::streams::{Admission, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
 use crate::reorder::{next_session, Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
-use crate::scheduler::{Limits, PeerQueue, BACKLOG_HOLD_BYTES};
+use crate::scheduler::{backlog_hold_bytes, Limits, PeerQueue};
 use crate::wire;
 
 /// How long a learned route stays valid without traffic.
@@ -70,8 +70,10 @@ fn wall_ms() -> u64 {
 }
 
 struct State {
-    /// Bytes waiting in the write queue of the stream to a peer.
+    /// Bytes on their way to a peer and not yet acknowledged.
     backlog: Box<dyn Fn(&str) -> usize + Send>,
+    /// Above this backlog, only reliable frames leave.
+    backlog_hold: usize,
     policy: Policy,
     router: Router,
     dedup: Dedup,
@@ -287,8 +289,8 @@ impl State {
             // how far ahead it is (see crate::clock).
             let allowance = peer.clock.expiry_allowance_ms(now);
             // A stream that cannot keep up gets reliable frames only; see
-            // crate::scheduler::BACKLOG_HOLD_BYTES.
-            let room = (self.backlog)(address) <= BACKLOG_HOLD_BYTES;
+            // crate::scheduler::backlog_hold_bytes.
+            let room = (self.backlog)(address) <= self.backlog_hold;
             for batch in peer.queue.poll_paced(now, &self.policy, room) {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {
@@ -452,6 +454,7 @@ pub async fn run(config: Config) -> Result<()> {
     let backlog_streams = streams.clone();
     let mut state = State {
         backlog: Box::new(move |a| backlog_streams.backlog(a)),
+        backlog_hold: backlog_hold_bytes(t.max_bytes_per_sec),
         policy,
         router: Router::new(ROUTE_TTL, t.local_forwarding),
         dedup: Dedup::new(Duration::from_millis(t.dedup_window_ms)),
