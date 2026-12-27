@@ -32,6 +32,11 @@ const PREAMBLE_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_INBOUND: usize = 12;
 /// Streams from one remote IP held at once.
 const MAX_PER_IP: usize = 4;
+/// How long sent data may stay unacknowledged before the kernel drops the
+/// connection (Linux `TCP_USER_TIMEOUT`).
+pub const USER_TIMEOUT: Duration = Duration::from_secs(1000);
+/// Longest wait between dials to a configured peer.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
 
@@ -431,9 +436,14 @@ impl Streams {
                 backoff = Duration::from_secs(1);
             }
             tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            backoff = next_backoff(backoff);
         }
     }
+}
+
+/// The wait before the next dial after one that failed.
+fn next_backoff(backoff: Duration) -> Duration {
+    (backoff * 2).min(MAX_BACKOFF)
 }
 
 fn tune(socket: &TcpStream) {
@@ -462,6 +472,33 @@ mod tests {
         // Same side twice: the newer wins.
         assert!(prefer_new("off1a", "off1b", true, true));
         assert!(prefer_new("off1a", "off1b", false, false));
+    }
+
+    #[test]
+    fn a_peer_is_redialled_within_seconds_after_a_long_outage() {
+        let mut b = Duration::from_secs(1);
+        for _ in 0..20 {
+            b = next_backoff(b);
+        }
+        assert!(b <= Duration::from_secs(5), "dial backoff grows to {b:?}");
+    }
+
+    /// After an outage, TCP's retransmission timer may have backed off to a
+    /// minute or more, and a stream that is still open carries nothing until
+    /// it fires. With a user timeout the kernel drops a connection whose data
+    /// has gone unacknowledged that long, and the dialler starts a fresh one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn streams_give_up_on_unacknowledged_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let c = TcpStream::connect(at).await.expect("connect");
+        tune(&c);
+        let t = socket2::SockRef::from(&c)
+            .tcp_user_timeout()
+            .expect("read option");
+        assert_eq!(t, Some(USER_TIMEOUT));
+        assert!(USER_TIMEOUT <= Duration::from_secs(20), "{USER_TIMEOUT:?}");
     }
 
     #[test]
