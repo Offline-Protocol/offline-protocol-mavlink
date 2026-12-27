@@ -114,7 +114,7 @@ impl State {
             return;
         }
         let source = Source::Endpoint(id);
-        self.router.learn(frame.sysid, frame.compid, &source, now);
+        self.router.learn_frame(&frame, &source, now);
         let target = frame.target();
         let endpoint_ids: Vec<u32> = self.endpoints.keys().copied().collect();
         let t = self.router.route(&source, target, &endpoint_ids, now);
@@ -211,7 +211,7 @@ impl State {
                 continue;
             }
             self.dedup.remember(&frame.bytes, Origin::FromMesh, now);
-            self.router.learn(frame.sysid, frame.compid, &source, now);
+            self.router.learn_frame(&frame, &source, now);
             let t = self
                 .router
                 .route(&source, frame.target(), &endpoint_ids, now);
