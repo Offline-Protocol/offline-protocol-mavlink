@@ -33,6 +33,9 @@ import time
 
 KEY = bytes(range(32))
 CMD_BASE = 40000
+# Frames sent within this long of the receiving program's start are not
+# owed: it may not have been listening yet.
+JOIN_S = 1.0
 
 
 def log(*a):
@@ -108,7 +111,8 @@ def vehicle(args):
     m = connect(mavutil, args.url, args.sysid, 1)
     seen = {}
     stats = {"sysid": args.sysid, "commands": 0, "duplicate_commands": 0, "ticks_sent": 0,
-             "attitude_sent": 0, "foreign_commands": 0, "sig_rejects": []}
+             "attitude_sent": 0, "foreign_commands": 0, "sig_rejects": [],
+             "started": round(time.time(), 3)}
     if args.signing:
         m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
         watch_signing(m, lambda reason, msgid, n, src: stats["sig_rejects"].append(
@@ -474,8 +478,12 @@ def check(args):
                 sent_times = s.get("tick_times", [])
                 # Ticks sent outside outages, at least a command TTL before
                 # the end, must have arrived.
-                due = [i for i, t in enumerate(sent_times) if not excused(t) and t < t_end - args.settle]
-                owed_ticks[v] = {i for i, t in enumerate(sent_times) if not excused(t)}
+                # A tick sent before this ground station was listening went
+                # to nobody (a UDP server only sends to clients it has heard
+                # from), so only ticks from JOIN_S after its start are owed.
+                due = [i for i, t in enumerate(sent_times)
+                       if not excused(t) and t_start + JOIN_S <= t < t_end - args.settle]
+                owed_ticks[v] = {i for i, t in enumerate(sent_times) if not excused(t) and t >= t_start + JOIN_S}
                 missing = [i for i in due if i not in set(ticks)]
                 r["ticks_due"] = len(due)
                 r["ticks_missing"] = len(missing)
@@ -486,7 +494,9 @@ def check(args):
                         v, len(missing), len(due), ratio, args.min_tick_ratio, missing[:10]))
         # Commands and acknowledgements.
         cmds = [e for e in evs if e["ev"] == "cmd" and e["dst"] == v]
-        owed_cmds[v] = {c["n"] for c in cmds if not excused(c["t"])}
+        # Likewise a command sent before the vehicle was there to hear it.
+        v_start = (stats.get(v) or {}).get("started", 0) + JOIN_S
+        owed_cmds[v] = {c["n"] for c in cmds if not excused(c["t"]) and c["t"] >= v_start}
         acks = [e for e in evs if e["ev"] == "ack" and e["src"] == v]
         ack_n = [a["n"] for a in acks]
         dup_acks = len(ack_n) - len(set(ack_n))
@@ -506,7 +516,7 @@ def check(args):
             r["ack_latency_ms_max"] = round(lat[-1] * 1000)
             if args.max_ack_median_ms and lat[len(lat) // 2] * 1000 > args.max_ack_median_ms:
                 fail("vehicle %d: median command latency %.0f ms above %d ms" % (v, lat[len(lat) // 2] * 1000, args.max_ack_median_ms))
-        due = [c for c in cmds if not excused(c["t"]) and c["t"] < t_end - args.settle]
+        due = [c for c in cmds if not excused(c["t"]) and v_start <= c["t"] < t_end - args.settle]
         acked = set(ack_n)
         missing = [c["n"] for c in due if c["n"] not in acked]
         ratio = 1 - len(missing) / len(due) if due else 1

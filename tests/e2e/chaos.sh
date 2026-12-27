@@ -233,11 +233,13 @@ case "$SCENARIO" in
             # (command_ttl_ms) so only those sent outside it are owed.
             CHECK=(--recovery "${OUTAGE_RECOVERY_S:-30}") ;;
   kill)     sleep 20
+            # Frames in flight when a bridge is killed (sent up to 1 s before)
+            # are part of the kill window.
             T0=$(now); stop_bridge air KILL; sleep 3
-            start air bridge-air "$BIN" run -c "$WORK/air.toml"; T1=$(now); mark kill_air "$T0" "$T1"
+            start air bridge-air "$BIN" run -c "$WORK/air.toml"; T1=$(now); mark kill_air "$(awk -v t="$T0" 'BEGIN{printf "%.3f", t-1}')" "$T1"
             sleep 40
             T0=$(now); stop_bridge ground KILL; sleep 3
-            start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"; T1=$(now); mark kill_ground "$T0" "$T1"
+            start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"; T1=$(now); mark kill_ground "$(awk -v t="$T0" 'BEGIN{printf "%.3f", t-1}')" "$T1"
             sleep 40
             # Frames in flight when a bridge is killed can arrive after newer
             # ones once it is back (the SDK stored them), and a signing
