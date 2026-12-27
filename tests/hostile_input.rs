@@ -967,7 +967,13 @@ fn noise_cannot_crowd_out_real_telemetry() {
         reliable_cap: 1000,
         max_age: Duration::from_secs(3),
     };
-    let attitude = encode(&MavMessage::ATTITUDE(Default::default()), 1, 1, 0, MavlinkVersion::V2);
+    let attitude = encode(
+        &MavMessage::ATTITUDE(Default::default()),
+        1,
+        1,
+        0,
+        MavlinkVersion::V2,
+    );
     let att_frame = parse_one(&attitude).expect("attitude parses");
     let t0 = Instant::now();
     let mut q = PeerQueue::new(limits, t0);
