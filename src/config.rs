@@ -375,6 +375,76 @@ impl Config {
         if t.telemetry_ttl_ms < 1_000 {
             bail!("traffic.telemetry_ttl_ms must be at least 1000");
         }
+        let range = |name: &str, v: u64, lo: u64, hi: u64| -> Result<()> {
+            if v < lo || v > hi {
+                bail!("traffic.{name} must be {lo} to {hi}");
+            }
+            Ok(())
+        };
+        const DAY_MS: u64 = 86_400_000;
+        range("command_ttl_ms", t.command_ttl_ms, 1_000, DAY_MS)?;
+        range("telemetry_ttl_ms", t.telemetry_ttl_ms, 1_000, DAY_MS)?;
+        range(
+            "telemetry_max_age_ms",
+            t.telemetry_max_age_ms,
+            100,
+            3_600_000,
+        )?;
+        range(
+            "reliable_queue_frames",
+            t.reliable_queue_frames as u64,
+            1,
+            1_000_000,
+        )?;
+        range("dedup_window_ms", t.dedup_window_ms, 100, 60_000)?;
+        range("reorder_hold_ms", t.reorder_hold_ms, 0, 60_000)?;
+        range("stats_interval_s", t.stats_interval_s, 0, 86_400)?;
+        if self.mesh.max_streams == 0 || self.mesh.max_streams > 1024 {
+            bail!("mesh.max_streams must be 1 to 1024");
+        }
+        let rate = |name: &str, hz: f64| -> Result<()> {
+            if !hz.is_finite() || hz < 0.0 {
+                bail!("traffic.{name} must be a number of Hz, 0 or more (got {hz})");
+            }
+            Ok(())
+        };
+        rate("default_rate_hz", t.default_rate_hz)?;
+        rate("heartbeat_rate_hz", t.heartbeat_rate_hz)?;
+        for (name, hz) in &t.rates {
+            rate(&format!("rates.{name}"), *hz)?;
+        }
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if e.kind == EndpointKind::Serial && e.baud == 0 {
+                bail!("endpoint {i} (serial): baud must be more than 0");
+            }
+        }
+        // Two sockets of the same protocol on one address: the second could
+        // never bind and would retry forever.
+        let mut bound: Vec<(bool, SocketAddr, String)> = Vec::new();
+        if let Some(l) = self.mesh.listen {
+            bound.push((true, l, "mesh.listen".to_string()));
+        }
+        for (i, e) in self.endpoints.iter().enumerate() {
+            let tcp = match e.kind {
+                EndpointKind::TcpServer => true,
+                EndpointKind::UdpServer | EndpointKind::UdpClient => false,
+                _ => continue,
+            };
+            if let Some(l) = e.listen {
+                bound.push((tcp, l, format!("endpoint {i}")));
+            }
+        }
+        for (i, (tcp, addr, what)) in bound.iter().enumerate() {
+            if let Some((_, _, other)) = bound[..i]
+                .iter()
+                .find(|(t, a, _)| t == tcp && a == addr && addr.port() != 0)
+            {
+                bail!(
+                    "{what} and {other} both use {} {addr}",
+                    if *tcp { "TCP" } else { "UDP" }
+                );
+            }
+        }
         self.policy()?;
         Ok(())
     }
@@ -450,6 +520,9 @@ impl Config {
 /// A message id from a name (`ATTITUDE`) or a number (`30`).
 pub fn resolve_id(name: &str) -> Result<u32> {
     if let Ok(n) = name.parse::<u32>() {
+        if n > 0xFF_FFFF {
+            bail!("message id {n} is out of range (MAVLink ids are 0 to 16777215)");
+        }
         return Ok(n);
     }
     message_id_from_name(&name.to_ascii_uppercase())

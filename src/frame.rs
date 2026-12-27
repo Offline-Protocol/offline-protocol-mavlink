@@ -146,6 +146,15 @@ pub struct Scanner {
     pub stats: ScanStats,
 }
 
+enum Inner {
+    /// A frame that checks out starts at this offset.
+    Verified(usize),
+    /// One might, once more bytes arrive.
+    Pending,
+    /// None does.
+    None,
+}
+
 enum Step {
     NeedMore,
     Skip(usize),
@@ -165,11 +174,21 @@ impl Scanner {
 
     /// Feeds bytes and returns every frame they complete, in order.
     pub fn push(&mut self, data: &[u8]) -> Vec<Frame> {
+        self.scan(data, false)
+    }
+
+    fn scan(&mut self, data: &[u8], last: bool) -> Vec<Frame> {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         let mut pos = 0;
-        loop {
-            match Self::step(&self.buf[pos..]) {
+        while pos < self.buf.len() {
+            match Self::step(&self.buf[pos..], last) {
+                // Nothing more will come, so a frame cut short is noise:
+                // look for the next start byte after it.
+                Step::NeedMore if last => {
+                    pos += 1;
+                    self.stats.skipped_bytes += 1;
+                }
                 Step::NeedMore => break,
                 Step::Skip(n) => {
                     pos += n;
@@ -189,9 +208,6 @@ impl Scanner {
                     }
                 }
             }
-            if pos >= self.buf.len() {
-                break;
-            }
         }
         self.buf.drain(..pos);
         // Never hold more than one maximal frame of unparsed bytes.
@@ -206,13 +222,72 @@ impl Scanner {
     /// Like [`Scanner::push`] for a datagram: anything left over is discarded,
     /// because a frame never spans two datagrams.
     pub fn push_datagram(&mut self, data: &[u8]) -> Vec<Frame> {
-        let frames = self.push(data);
+        let frames = self.scan(data, true);
         self.stats.skipped_bytes += self.buf.len() as u64;
         self.buf.clear();
         frames
     }
 
-    fn step(buf: &[u8]) -> Step {
+    /// One step of scanning at the start of `buf`. `last` says no more
+    /// bytes will follow (a datagram, or one frame from the mesh).
+    fn step(buf: &[u8], last: bool) -> Step {
+        // A frame whose message id the dialect does not know has no CRC to
+        // check, so a start byte in line noise followed by such an id looks
+        // like one and would swallow up to 280 bytes, real frames included.
+        // If a frame that does check out starts inside it, the "unknown
+        // frame" was noise: resume at the real one. If one may start inside
+        // it but is not complete yet, wait for more bytes (at most one more
+        // frame's worth) before deciding.
+        match Self::candidate(buf) {
+            Step::Frame(frame, n) if !frame.known => match Self::inner(buf, n, last) {
+                Inner::Verified(k) => Step::Skip(k),
+                Inner::Pending if !last => Step::NeedMore,
+                _ => Step::Frame(frame, n),
+            },
+            Step::NeedMore if !last && Self::unknown_header(buf) => {
+                match Self::inner(buf, buf.len(), last) {
+                    Inner::Verified(k) => Step::Skip(k),
+                    _ => Step::NeedMore,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether `buf` starts with a complete header naming a message id the
+    /// dialect does not know.
+    fn unknown_header(buf: &[u8]) -> bool {
+        let msgid = match buf.first() {
+            Some(&STX_V2) if buf.len() >= 10 => {
+                buf[7] as u32 | (buf[8] as u32) << 8 | (buf[9] as u32) << 16
+            }
+            Some(&STX_V1) if buf.len() >= 6 => buf[5] as u32,
+            _ => return false,
+        };
+        crc_extra(msgid).is_none()
+    }
+
+    /// Looks for a frame that checks out starting at offsets 1 to `end` - 1.
+    fn inner(buf: &[u8], end: usize, last: bool) -> Inner {
+        let mut pending = false;
+        for k in 1..end.min(buf.len()) {
+            if buf[k] != STX_V1 && buf[k] != STX_V2 {
+                continue;
+            }
+            match Self::candidate(&buf[k..]) {
+                Step::Frame(f, _) if f.known => return Inner::Verified(k),
+                Step::NeedMore if !last && !Self::unknown_header(&buf[k..]) => pending = true,
+                _ => {}
+            }
+        }
+        if pending {
+            Inner::Pending
+        } else {
+            Inner::None
+        }
+    }
+
+    fn candidate(buf: &[u8]) -> Step {
         let Some(start) = buf.iter().position(|b| *b == STX_V1 || *b == STX_V2) else {
             return if buf.is_empty() {
                 Step::NeedMore
@@ -306,7 +381,7 @@ impl Scanner {
 /// Parses exactly one frame from `bytes` (as carried inside a mesh batch).
 /// Returns `None` if `bytes` is not exactly one well-formed frame.
 pub fn parse_one(bytes: &[u8]) -> Option<Frame> {
-    match Scanner::step(bytes) {
+    match Scanner::step(bytes, true) {
         Step::Frame(frame, n) if n == bytes.len() => Some(frame),
         _ => None,
     }

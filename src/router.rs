@@ -206,11 +206,16 @@ impl Router {
 }
 
 /// Remembers recently seen frames to drop duplicates and echoes.
+///
+/// Every frame a local endpoint sends passes through here, so each step is
+/// constant time however many frames are in the window.
 #[derive(Debug)]
 pub struct Dedup {
     window: Duration,
+    /// Sightings in time order: when, and the frame's hash.
     order: VecDeque<(Instant, u64)>,
-    seen: HashMap<u64, Origin>,
+    /// Hash -> how it was last seen, and when.
+    seen: HashMap<u64, (Origin, Instant)>,
 }
 
 /// How a remembered frame was seen.
@@ -221,6 +226,9 @@ pub enum Origin {
     /// It arrived from the mesh.
     FromMesh,
 }
+
+/// Most sightings held, whatever the window.
+pub const DEDUP_CAP: usize = 65_536;
 
 impl Dedup {
     /// An empty memory with the given window.
@@ -238,37 +246,51 @@ impl Dedup {
         h.finish()
     }
 
-    fn expire(&mut self, now: Instant) {
-        while let Some((at, h)) = self.order.front().copied() {
-            if now.saturating_duration_since(at) <= self.window {
-                break;
-            }
-            self.order.pop_front();
-            // Only remove if no newer insertion of the same hash is pending.
-            if !self.order.iter().any(|(_, x)| *x == h) {
+    /// Forgets the oldest sighting. The frame itself is forgotten only if
+    /// this was its latest sighting.
+    fn pop(&mut self) {
+        if let Some((at, h)) = self.order.pop_front() {
+            if self.seen.get(&h).is_some_and(|(_, last)| *last == at) {
                 self.seen.remove(&h);
             }
         }
-        // Hard cap on memory.
-        while self.order.len() > 65_536 {
-            if let Some((_, h)) = self.order.pop_front() {
-                self.seen.remove(&h);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((at, _)) = self.order.front() {
+            if now.saturating_duration_since(*at) <= self.window {
+                break;
             }
+            self.pop();
+        }
+        // Hard cap on memory.
+        while self.order.len() > DEDUP_CAP {
+            self.pop();
         }
     }
 
     /// Whether `bytes` was seen within the window, and how.
     pub fn check(&mut self, bytes: &[u8], now: Instant) -> Option<Origin> {
         self.expire(now);
-        self.seen.get(&Self::hash(bytes)).copied()
+        self.seen.get(&Self::hash(bytes)).map(|(o, _)| *o)
     }
 
     /// Remembers `bytes`.
     pub fn remember(&mut self, bytes: &[u8], origin: Origin, now: Instant) {
         self.expire(now);
         let h = Self::hash(bytes);
-        self.seen.insert(h, origin);
+        self.seen.insert(h, (origin, now));
         self.order.push_back((now, h));
+    }
+
+    /// Frames remembered now.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether nothing is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
     }
 }
 
