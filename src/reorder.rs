@@ -277,10 +277,9 @@ impl Reorder {
     fn retire(&mut self, out: &mut Vec<Vec<Vec<u8>>>) {
         let Some(mut c) = self.cur.take() else { return };
         let mut beyond = BTreeSet::new();
+        // Indices at or above `next_reliable` are looked up in `beyond`, so
+        // the gaps between held batches need no entries in `skipped`.
         for (r, held) in std::mem::take(&mut c.held) {
-            if r > c.next_reliable {
-                c.skipped.extend(c.next_reliable..r);
-            }
             beyond.insert(r);
             out.push(held.frames);
         }
@@ -308,7 +307,7 @@ impl Reorder {
         self.retire(out);
         self.begin(h);
         if let (Some(r), Some(c)) = (prior, self.cur.as_mut()) {
-            let past = r.beyond.last().map_or(0, |b| b + 1);
+            let past = r.beyond.last().map_or(0, |b| b.saturating_add(1));
             c.next_reliable = c.next_reliable.max(r.next_reliable).max(past);
             c.promised = c.promised.max(c.next_reliable);
             c.skipped = before(c.next_reliable)
@@ -382,6 +381,13 @@ impl Reorder {
         now: Instant,
     ) -> Vec<Vec<Vec<u8>>> {
         let mut out = Vec::new();
+        if kind == Kind::Reliable && h.reliable == u64::MAX {
+            // No sender gets this far (it would take 584 million years at
+            // 1,000 batches a second); only a broken or hostile peer sends
+            // it, and there is no index after it to move on to.
+            self.stats.repeated += 1;
+            return out;
+        }
         match self.session() {
             None => self.begin(h),
             Some(id) if id == h.session => {}
