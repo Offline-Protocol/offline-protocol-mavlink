@@ -471,6 +471,58 @@ on `main`:
   5 m; LAND is acknowledged. On the clean link MAVProxy runs as a second
   ground station at the same time and must report the vehicle online.
 
+Workflow `chaos` (`.github/workflows/chaos.yml`) runs on every push and pull
+request. Each scenario job runs two bridges in network namespaces with a
+pymavlink vehicle (HEARTBEAT, 50 Hz ATTITUDE, a numbered STATUSTEXT every
+second) and a ground station that sends a numbered COMMAND_LONG every 2 s,
+MAVLink 2 signing on, `data_dir` on tmpfs, and applies one scenario:
+
+- **links**: 5 %, 20 % and 50 % loss; 300 ms delay with 100 ms jitter;
+  25 % of packets reordered; 25 % duplicated; a 30 s outage.
+- **bridges**: SIGKILL and restart of each bridge in turn; the vehicle
+  bridge's clock 50 minutes ahead, 50 minutes behind, 3 hours ahead, or
+  3 days behind and set right after 60 s (as when GPS time arrives); the
+  clock jumping 30 s back and then 10 minutes forward while the bridges run.
+- **traffic**: MAVLink 1; 20,000 distinct ATTITUDE frames a second from a
+  second source for 60 s; 64 extra UDP clients, 40 TCP clients and
+  oversized datagrams on the ground bridge; random and mutated bytes into
+  every endpoint and the peer-stream port; a copied identity assertion
+  presented once a second for 40 s.
+
+Every scenario checks that no STATUSTEXT, command or COMMAND_ACK arrives
+twice, that no signed frame is rejected, that each bridge stays under
+150 MB resident and 256 open files and is still running at the end, plus
+the scenario's own delivery, ordering and recovery limits. On the 0.1.2
+code every STATUSTEXT owed and every command was delivered in every
+scenario. The longest HEARTBEAT gap outside a declared outage was 1.05 s,
+except 1.23 s at 5 % loss, 1.33 s at 300 ms delay and 3.03 s at 20 % loss.
+The median COMMAND_ACK round trip was 49 to 148 ms (625 ms at 300 ms
+delay); the worst was 16.8 s, at 50 % loss and after the 30 s outage.
+
+Also in `chaos`:
+
+- **four bridges at once**: two vehicles and two ground stations, each
+  ground station commanding both vehicles; every STATUSTEXT and command
+  from and to each vehicle arrives once and in order.
+- **a 3-minute soak** (the long one is below).
+- **ArduPilot Copter SITL over impaired links**, with the checks above:
+  20 % loss and 300 ms delay, then a 30 s outage (mission upload 24.0 s,
+  read back 18.3 s, every command after the outage acknowledged), and
+  16 kbit/s with 100 ms delay (upload 15.6 s, read back 15.1 s). On these
+  links ArduCopter can disarm itself before a slow takeoff command
+  arrives; the check then arms again, at most three times, and reports
+  how often it did.
+
+Workflow `soak` (`.github/workflows/soak.yml`, on demand and weekly) runs
+two bridges for 25 minutes over a link with 20 ms delay and 1 % loss,
+carrying, besides the traffic above, 100 telemetry values a second over
+300 names. It fails if memory, open files or queues keep growing, or if
+any STATUSTEXT or command is lost or delivered twice. On the 0.1.2 code:
+all 1,499 STATUSTEXT owed and all 754 commands arrived, none twice or out
+of order; the longest HEARTBEAT gap was 1.09 s; the median COMMAND_ACK
+round trip was 101 ms and the worst 531 ms; no signed frame was rejected;
+each bridge stayed at or under 14.7 MB resident and 15 open files.
+
 Workflow `release` (`.github/workflows/release.yml`) builds the binaries,
 tarballs and Debian packages for x86_64, arm64 and armv7 and checks their
 contents (the internal release checklist is not shipped; the tarball holds
@@ -499,15 +551,20 @@ the installed configuration there (no systemd in the container).
   hardware. Serial is tested with a pty pair; arm builds and packages are
   tested under QEMU only, and the arm packages' systemd service is never
   started.
-- Clock differences other than two minutes, clocks that jump while the
-  bridges run, a relay whose clock differs from the ends (the bridge only
-  allows for the far end's clock; a relay's SDK may judge expiry by its
-  own), and the chrony setup in docs/INTEGRATION.md.
-- More than one vehicle bridge per ground bridge, long runs (hours),
-  restarts in the middle of a mission upload or parameter download, and a
-  restart through a relay.
+- A relay whose clock differs from the ends (the bridge only allows for
+  the far end's clock; a relay's SDK may judge expiry by its own), and the
+  chrony setup in docs/INTEGRATION.md.
+- More than two vehicle bridges, runs longer than 25 minutes, restarts in
+  the middle of a mission upload or parameter download, and a restart
+  through a relay.
+- Slow storage under `data_dir` (see Limits): CI keeps it on tmpfs in the
+  chaos and soak runs. On the runner's disk, SDK calls of up to about 1 s
+  paused traffic.
+- On macOS, telemetry pacing counts only the bridge's own queue, not data
+  in flight; slow links are tested on Linux only.
 - Mixed versions: a 0.1.1 bridge reads 0.1.0's batches (unit tested), but
-  a 0.1.0 bridge ignores 0.1.1's, and no mixed pair is run in CI.
+  a 0.1.0 bridge ignores 0.1.1's; 0.1.2 kept 0.1.1's batch format, but no
+  mixed pair is run in CI.
 - Windows.
 
 ## Documentation
