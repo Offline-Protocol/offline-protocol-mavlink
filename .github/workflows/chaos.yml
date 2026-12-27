@@ -158,10 +158,24 @@ jobs:
           retention-days: 7
 
   sitl-lossy:
-    name: chaos ArduPilot SITL (20% loss, 300 ms delay, 30 s outage)
+    name: chaos ArduPilot SITL (${{ matrix.title }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: lossy
+            title: 20% loss, 300 ms delay, 30 s outage
+            outage: "1"
+            artifact: chaos-sitl-lossy
+          # A link slower than the telemetry offered: mission replies and
+          # acknowledgements must not wait behind a growing queue.
+          - profile: slow
+            title: 16 kbit/s link, 100 ms delay
+            outage: ""
+            artifact: chaos-sitl-slow
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -191,19 +205,19 @@ jobs:
           [ -f sitl/copter.parm ] || curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 \
             "https://raw.githubusercontent.com/ArduPilot/ardupilot/${{ steps.sitl.outputs.commit }}/Tools/autotest/default_params/copter.parm" \
             -o sitl/copter.parm
-      - name: Mission, mode and arm over a lossy link, then a 30 s outage
+      - name: Mission, mode and arm over the ${{ matrix.profile }} link
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
           WORK: ${{ runner.temp }}/e2e
-          OUTAGE: "1"
-        run: tests/e2e/run.sh sitl bin/op-mavlink sitl/arducopter sitl/copter.parm lossy
+          OUTAGE: ${{ matrix.outage }}
+        run: tests/e2e/run.sh sitl bin/op-mavlink sitl/arducopter sitl/copter.parm ${{ matrix.profile }}
       - name: Timings
         if: always()
         run: cat "${{ runner.temp }}"/e2e/report-*.json || true
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chaos-sitl-lossy
+          name: ${{ matrix.artifact }}
           path: |
             ${{ runner.temp }}/e2e/*.log
             ${{ runner.temp }}/e2e/*.jsonl

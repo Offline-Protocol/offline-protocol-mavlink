@@ -2,8 +2,8 @@
 # End-to-end run: two op-mavlink bridges in separate network namespaces,
 # joined only by the Offline Protocol peer stream.
 #
-#   run.sh sitl  <op-mavlink> <arducopter> <copter.parm> [clean|constrained|lossy]
-#   run.sh fake  <op-mavlink> [clean|constrained|lossy]
+#   run.sh sitl  <op-mavlink> <arducopter> <copter.parm> [clean|constrained|lossy|slow]
+#   run.sh fake  <op-mavlink> [clean|constrained|lossy|slow]
 #
 # With OUTAGE=1, a SITL run that passed then drops the link for 30 s and
 # checks ArduPilot's HEARTBEAT and command acknowledgements come back.
@@ -49,7 +49,7 @@ trap cleanup EXIT
 "$HERE/netns.sh" up "$PROFILE"
 
 BUDGET=16000
-if [ "$PROFILE" = "constrained" ] || [ "$PROFILE" = "lossy" ]; then BUDGET=4000; fi
+if [ "$PROFILE" = "constrained" ] || [ "$PROFILE" = "lossy" ] || [ "$PROFILE" = "slow" ]; then BUDGET=4000; fi
 
 write_config() { # name data endpoint-block mesh-block
   cat > "$WORK/$1.toml" <<CFG
