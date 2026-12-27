@@ -4,6 +4,12 @@ name: chaos
 # network, four bridges at once, a short soak, and ArduPilot SITL on a lossy
 # link with an outage. Each runs in Linux network namespaces on the runner.
 # See tests/e2e/chaos.sh, multi.sh, soak.sh and run.sh.
+#
+# The bridges' data_dir is on tmpfs (/dev/shm). These jobs test the bridge
+# under link faults; on the runner's disk the SDK's durable store writes
+# held the engine thread for up to a second at a time, which showed up as
+# HEARTBEAT gaps of 3 to 6 s on clean links (stall comparison, PR #13). The
+# warning `the SDK held the engine thread` reports that on real hardware.
 
 on:
   push:
@@ -79,20 +85,20 @@ jobs:
       - name: Run
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
-          WORK: ${{ runner.temp }}/e2e
+          WORK: /dev/shm/e2e
         run: tests/e2e/chaos.sh bin/op-mavlink ${{ matrix.scenario }}
       - name: Report
         if: always()
-        run: cat "${{ runner.temp }}"/e2e/report-*.json 2>/dev/null || true
+        run: cat /dev/shm/e2e/report-*.json 2>/dev/null || true
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chaos-${{ matrix.scenario }}
           path: |
-            ${{ runner.temp }}/e2e/*.log
-            ${{ runner.temp }}/e2e/*.jsonl
-            ${{ runner.temp }}/e2e/*.json
-            ${{ runner.temp }}/e2e/phases.txt
+            /dev/shm/e2e/*.log
+            /dev/shm/e2e/*.jsonl
+            /dev/shm/e2e/*.json
+            /dev/shm/e2e/phases.txt
           retention-days: 7
 
   multi:
@@ -114,16 +120,16 @@ jobs:
       - name: Run
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
-          WORK: ${{ runner.temp }}/e2e
+          WORK: /dev/shm/e2e
         run: tests/e2e/multi.sh bin/op-mavlink 90
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chaos-multi
           path: |
-            ${{ runner.temp }}/e2e/*.log
-            ${{ runner.temp }}/e2e/*.jsonl
-            ${{ runner.temp }}/e2e/*.json
+            /dev/shm/e2e/*.log
+            /dev/shm/e2e/*.jsonl
+            /dev/shm/e2e/*.json
           retention-days: 7
 
   soak-short:
@@ -145,16 +151,16 @@ jobs:
       - name: Run
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
-          WORK: ${{ runner.temp }}/e2e
+          WORK: /dev/shm/e2e
         run: tests/e2e/soak.sh bin/op-mavlink 3
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chaos-soak-short
           path: |
-            ${{ runner.temp }}/e2e/*.log
-            ${{ runner.temp }}/e2e/*.jsonl
-            ${{ runner.temp }}/e2e/*.json
+            /dev/shm/e2e/*.log
+            /dev/shm/e2e/*.jsonl
+            /dev/shm/e2e/*.json
           retention-days: 7
 
   sitl-lossy:
@@ -194,18 +200,18 @@ jobs:
       - name: Mission, mode and arm over a lossy link, then a 30 s outage
         env:
           PYTHON: ${{ github.workspace }}/.venv/bin/python
-          WORK: ${{ runner.temp }}/e2e
+          WORK: /dev/shm/e2e
           OUTAGE: "1"
         run: tests/e2e/run.sh sitl bin/op-mavlink sitl/arducopter sitl/copter.parm lossy
       - name: Timings
         if: always()
-        run: cat "${{ runner.temp }}"/e2e/report-*.json || true
+        run: cat /dev/shm/e2e/report-*.json || true
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chaos-sitl-lossy
           path: |
-            ${{ runner.temp }}/e2e/*.log
-            ${{ runner.temp }}/e2e/*.jsonl
-            ${{ runner.temp }}/e2e/report-*.json
+            /dev/shm/e2e/*.log
+            /dev/shm/e2e/*.jsonl
+            /dev/shm/e2e/report-*.json
           retention-days: 7

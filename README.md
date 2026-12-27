@@ -286,6 +286,10 @@ Example files: [examples/drone.toml](examples/drone.toml),
 
 ## Limits
 
+- **Storage speed.** The SDK flushes its state to `data_dir` on the thread
+  that moves every message, so slow storage stalls traffic both ways. Use
+  an SSD, eMMC or a high-endurance SD card (see docs/INTEGRATION.md,
+  Storage for data_dir); the bridge warns when it happens.
 - **Bandwidth.** Over an IP link the bridge sends at most
   `traffic.max_bytes_per_sec` per peer (16,000 bytes/s by default, counting
   an estimate of encryption and framing overhead). If the mesh path to a

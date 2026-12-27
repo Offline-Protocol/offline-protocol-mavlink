@@ -170,6 +170,16 @@ could measure.
 - **Latency grows over minutes.** The budget is above what the link can
   carry, so frames queue in TCP and in the SDK. Lower
   `max_bytes_per_sec` until latency stays flat.
+- **HEARTBEAT drops for seconds on a good link, both directions at once,
+  with `the SDK held the engine thread` in the log.** The SDK writes its
+  state to `data_dir` durably (each write is flushed to the disk) and does
+  so on the thread that also moves every message, so while a flush waits,
+  nothing crosses the mesh. The warning sums those waits every 10 s. Put
+  `data_dir` on fast local storage (an SSD or eMMC; an industrial or
+  high-endurance SD card at least), not a slow SD card, USB stick or
+  network file system. In CI, on the runner's disk, single calls took up to
+  1 s and HEARTBEAT gaps reached 3 to 6 s; with `data_dir` on tmpfs there
+  were none.
 - **`endpoint_overflow` rising.** A local endpoint cannot keep up, usually a
   serial link at a low baud rate receiving more than it can carry. Raise the
   baud rate or lower rates on the other side.
