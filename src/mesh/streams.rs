@@ -45,11 +45,6 @@ const PREAMBLE_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_INBOUND: usize = 12;
 /// Streams from one remote IP held at once.
 const MAX_PER_IP: usize = 4;
-/// A held stream younger than this is still in the window where both
-/// bridges may have dialled each other; the lower-address rule decides.
-const RACE: Duration = Duration::from_secs(3);
-/// A held stream that carried authenticated traffic this recently is live.
-const LIVE: Duration = Duration::from_secs(10);
 /// How long sent data may stay unacknowledged before the kernel drops the
 /// connection (Linux `TCP_USER_TIMEOUT`). After an outage TCP's
 /// retransmission timer may have backed off to a minute or more, and an open
@@ -60,6 +55,11 @@ pub const USER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest wait between dials to a configured peer, so a link that comes
 /// back is used within seconds. A dial to an absent peer is one SYN.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// A held stream younger than this is still in the window where both
+/// bridges may have dialled each other; the lower-address rule decides.
+const RACE: Duration = Duration::from_secs(3);
+/// A held stream that carried authenticated traffic this recently is live.
+const LIVE: Duration = Duration::from_secs(10);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
 
