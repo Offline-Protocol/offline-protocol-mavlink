@@ -13,6 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use crate::frame::Frame;
+
 /// Where a frame came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -81,6 +83,20 @@ impl Router {
                     .or_default()
                     .insert(p.clone(), Seen { at: now });
             }
+        }
+    }
+
+    /// Records where the sender of `frame` lives, as [`Router::learn`] does,
+    /// if the frame is one whose CRC was checked. A frame with a message id
+    /// outside the bundled dialect cannot be checked, and line noise or a
+    /// random datagram parses as many of those, each with a random system
+    /// id. Learning from them would let noise claim the vehicle's or the
+    /// ground station's id and hold its traffic on the wrong side for the
+    /// route lifetime (60 s). Such frames are still forwarded (if
+    /// `forward_unknown` is on); they just never move a route.
+    pub fn learn_frame(&mut self, frame: &Frame, source: &Source, now: Instant) {
+        if frame.known {
+            self.learn(frame.sysid, frame.compid, source, now);
         }
     }
 
