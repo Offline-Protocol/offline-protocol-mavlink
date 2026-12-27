@@ -119,6 +119,16 @@ pub fn backlog_hold_bytes(max_bytes_per_sec: u64) -> usize {
 /// Smallest [`backlog_hold_bytes`].
 pub const MIN_BACKLOG_HOLD_BYTES: usize = 4096;
 
+/// While a stream stays backlogged, the newest telemetry still leaves once
+/// per [`TRICKLE`], at most [`TRICKLE_BYTES`] of it (longest-waiting keys
+/// first), so the ground station keeps a current picture: on a lossy link
+/// the backlog may never clear.
+pub const TRICKLE: Duration = Duration::from_secs(1);
+
+/// See [`TRICKLE`]: a HEARTBEAT, ATTITUDE, GPS_RAW_INT,
+/// GLOBAL_POSITION_INT and SYS_STATUS fit.
+pub const TRICKLE_BYTES: usize = 320;
+
 /// Most latest-class values waiting per peer.
 pub const MAX_LATEST_KEYS: usize = 4096;
 
@@ -148,6 +158,8 @@ pub struct PeerQueue {
     last_sent: HashMap<LatestKey, Instant>,
     tokens: f64,
     refilled: Instant,
+    /// When telemetry last left while the stream was backlogged.
+    trickled: Option<Instant>,
     /// Counters.
     pub stats: QueueStats,
 }
@@ -163,6 +175,7 @@ impl PeerQueue {
             last_sent: HashMap::new(),
             tokens: limits.bytes_per_sec as f64,
             refilled: now,
+            trickled: None,
             stats: QueueStats::default(),
         }
     }
@@ -252,10 +265,11 @@ impl PeerQueue {
     }
 
     /// [`poll`](Self::poll), but with `latest_allowed` false only reliable
-    /// frames are taken (and a heartbeat overtaken by them, as usual):
-    /// latest-class values keep waiting, and keep being replaced by newer
-    /// ones. The budget does not build up meanwhile, so telemetry does not
-    /// leave in a burst once the stream has room again.
+    /// frames are taken (and a heartbeat overtaken by them, as usual), plus
+    /// at most [`TRICKLE_BYTES`] of the newest telemetry once per
+    /// [`TRICKLE`]: latest-class values keep waiting, and keep being
+    /// replaced by newer ones. The budget does not build up meanwhile, so
+    /// telemetry does not leave in a burst once the stream has room again.
     pub fn poll_paced(
         &mut self,
         now: Instant,
@@ -287,7 +301,16 @@ impl PeerQueue {
             .retain(|_, p| now.saturating_duration_since(p.at) <= max_age);
         self.stats.expired += (before - self.latest.len()) as u64;
 
-        if latest_allowed && self.tokens > 0.0 && !self.latest.is_empty() {
+        let trickle = !latest_allowed
+            && self
+                .trickled
+                .is_none_or(|t| now.saturating_duration_since(t) >= TRICKLE);
+        let select = if latest_allowed {
+            self.tokens > 0.0
+        } else {
+            trickle
+        };
+        if select && !self.latest.is_empty() {
             // Due keys: checked message ids before unchecked ones (which is
             // what noise parses as), then the one waiting longest first.
             // `None` (never sent) sorts before every time.
@@ -305,7 +328,11 @@ impl PeerQueue {
             due.sort();
 
             let mut size = 0usize;
-            let mut budget = self.tokens - MESSAGE_OVERHEAD as f64;
+            let mut budget = if latest_allowed {
+                self.tokens - MESSAGE_OVERHEAD as f64
+            } else {
+                TRICKLE_BYTES as f64
+            };
             for (_, _, key) in due {
                 let len = self.latest[&key].bytes.len() + 2;
                 let cost = (len as f64) * 4.0 / 3.0;
@@ -324,6 +351,9 @@ impl PeerQueue {
             if size > 0 {
                 let messages = size.div_ceil(self.limits.max_batch_bytes) as u64;
                 self.charge(size, messages);
+                if !latest_allowed {
+                    self.trickled = Some(now);
+                }
             }
         }
         // Signed values overtaken by a newer frame from the same sender.
@@ -440,11 +470,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_that_stays_backlogged_still_gets_the_newest_telemetry_now_and_then() {
+        // Found in CI: on a 20 % loss link the stream stayed backlogged, so
+        // no telemetry left at all and the ground station never saw a GPS
+        // fix. Ten seconds of a backlogged stream, five keys updated every
+        // flush.
+        let t0 = Instant::now();
+        let mut q = PeerQueue::new(limits(10_000), t0);
+        let step = Duration::from_millis(50);
+        let mut now = t0;
+        let ids = [0u32, 1, 24, 30, 33];
+        let mut sent: HashMap<u32, usize> = HashMap::new();
+        let (mut batches, mut bytes) = (0usize, 0usize);
+        for i in 0..200u32 {
+            now += step;
+            for id in ids {
+                q.push_latest(key(id), vec![id as u8, i as u8], now);
+            }
+            for b in q.poll_paced(now, &policy(), false) {
+                if b.kind != Kind::Latest {
+                    continue;
+                }
+                batches += 1;
+                for f in &b.frames {
+                    bytes += f.len();
+                    assert_eq!(f[1], i as u8, "not the newest value");
+                    *sent.entry(u32::from(f[0])).or_default() += 1;
+                }
+            }
+        }
+        assert!(
+            (9..=11).contains(&batches),
+            "{batches} telemetry batches in 10 s"
+        );
+        assert!(bytes <= 11 * TRICKLE_BYTES, "{bytes} bytes");
+        for id in ids {
+            assert!(sent.get(&id).copied().unwrap_or(0) >= 8, "{id}: {sent:?}");
+        }
+    }
+
+    #[test]
     fn a_backlogged_stream_gets_commands_and_later_only_the_newest_telemetry() {
         let t0 = Instant::now();
         let mut q = PeerQueue::new(limits(10_000), t0);
         let step = Duration::from_millis(50);
         let mut now = t0;
+        let mut trickled = 0usize;
         // Two seconds of a backlogged stream: ATTITUDE replaced every flush,
         // 20 other telemetry keys, a command every 500 ms.
         for i in 0..40u8 {
@@ -459,15 +530,28 @@ mod tests {
                 q.push_reliable(vec![76, i], true);
             }
             let out = q.poll_paced(now, &policy(), false);
-            assert!(
-                out.iter().all(|b| b.kind == Kind::Reliable),
-                "telemetry left while backlogged"
-            );
+            // Only the trickle: one small batch a second at most.
+            for b in out.iter().filter(|b| b.kind != Kind::Reliable) {
+                trickled += 1;
+                let size: usize = b.frames.iter().map(|f| f.len() + 2).sum();
+                assert!(
+                    size <= TRICKLE_BYTES,
+                    "{size} bytes of telemetry while backlogged"
+                );
+            }
             if i % 10 == 0 {
-                assert_eq!(out.len(), 1, "the command waited");
+                assert_eq!(
+                    out.iter().filter(|b| b.kind == Kind::Reliable).count(),
+                    1,
+                    "the command waited"
+                );
             }
         }
         assert!(q.stats.backlogged >= 36);
+        assert!(
+            trickled <= 2,
+            "{trickled} telemetry batches in 2 s while backlogged"
+        );
         // The stream has room again: the newest ATTITUDE goes, not a burst
         // of everything the budget would have saved up meanwhile.
         now += step;

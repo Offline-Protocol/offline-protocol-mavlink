@@ -173,7 +173,8 @@ could measure.
   acknowledged, the bridge sends only commands, acknowledgements,
   the mission, parameters and STATUSTEXT, and keeps the newest telemetry
   values until there is room, so commands do not wait behind old
-  telemetry. This is working as intended; lower `max_bytes_per_sec` toward
+  telemetry. About once a second the newest values (up to 320 bytes) go
+  anyway, so the picture stays current even if the backlog never clears. This is working as intended; lower `max_bytes_per_sec` toward
   what the link carries if you want steadier telemetry.
 - **Latency grows over minutes.** On Linux the bridge counts data the peer
   has not acknowledged yet, in flight on the link included, and holds
