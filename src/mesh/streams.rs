@@ -671,11 +671,12 @@ struct Sample {
 }
 
 /// Reads `TCP_INFO` for `socket`. Neither the standard library, tokio,
-/// socket2 nor nix offers it; this is the crate's only `unsafe`. All zero if
-/// the call fails; fields a kernel does not fill stay zero.
+/// socket2 nor nix offers it; this is the crate's only `unsafe`. `None` if
+/// the call fails (QEMU's user-mode emulation does not pass it on); fields
+/// a kernel does not fill stay zero.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn sample(socket: &TcpStream) -> Sample {
+fn try_sample(socket: &TcpStream) -> Option<Sample> {
     use std::os::fd::AsRawFd;
     // SAFETY: `tcp_info` is plain integers, so all-zero is a valid value.
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
@@ -694,7 +695,7 @@ fn sample(socket: &TcpStream) -> Sample {
         )
     };
     if rc != 0 {
-        return Sample::default();
+        return None;
     }
     let in_flight = (info.tcpi_unacked as usize) * (info.tcpi_snd_mss as usize)
         + info.tcpi_notsent_bytes as usize;
@@ -703,16 +704,22 @@ fn sample(socket: &TcpStream) -> Sample {
     } else {
         Duration::ZERO
     };
-    Sample {
+    Some(Sample {
         in_flight,
         queue_delay,
-    }
+    })
 }
 
 /// Not available: only the write queue counts (see [`Streams::backlog`]).
 #[cfg(not(target_os = "linux"))]
-fn sample(_socket: &TcpStream) -> Sample {
-    Sample::default()
+fn try_sample(_socket: &TcpStream) -> Option<Sample> {
+    None
+}
+
+/// [`try_sample`], all zero where it is not available, so only the write
+/// queue counts.
+fn sample(socket: &TcpStream) -> Sample {
+    try_sample(socket).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -784,7 +791,11 @@ mod tests {
         let dial = tokio::spawn(async move { TcpStream::connect(at).await.expect("connect") });
         let (_peer, _) = listener.accept().await.expect("accept");
         let c = dial.await.expect("dial");
-        assert_eq!(sample(&c).in_flight, 0);
+        let Some(idle) = try_sample(&c) else {
+            eprintln!("TCP_INFO is not available here (QEMU user mode); skipped");
+            return;
+        };
+        assert_eq!(idle.in_flight, 0);
         // The peer never reads: fill its receive window and our send buffer.
         let chunk = vec![0u8; 64 * 1024];
         let mut sent = 0usize;
