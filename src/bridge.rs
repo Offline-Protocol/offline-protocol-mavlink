@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::clock::{wait_for_clock, PeerClock, WallWatch, WARN_MS};
+use crate::clock::{wait_for_clock, PeerClock, WallWatch, CLOCK_WAIT, WARN_MS};
 use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
@@ -55,7 +55,8 @@ struct Peer {
     clock: PeerClock,
     /// Clock offset last warned about.
     clock_warned: Option<i64>,
-    /// When the current stream to this peer came up.
+    /// When the current stream to this peer came up, or its secure session
+    /// became ready after that.
     linked_at: Option<Instant>,
     /// When a clock beacon last went to this peer.
     beacon_at: Option<Instant>,
@@ -254,26 +255,30 @@ impl State {
         }
         for (address, peer) in self.peers.iter_mut() {
             let known = peer.clock.ahead_ms(now).is_some();
-            if wait_for_clock(peer.linked_at, known, now) {
-                // Nothing is lost by waiting: frames stay queued here. The
-                // peer may be waiting for our clock too, so tell it with an
-                // empty telemetry batch, which carries the clock and nothing
-                // else.
-                if peer
+            // Right after a peer's session is ready, tell it our clock with
+            // empty telemetry batches, which carry the clock and nothing
+            // else, so neither side has to wait for the other's traffic.
+            let fresh = peer
+                .linked_at
+                .is_some_and(|t| now.saturating_duration_since(t) < CLOCK_WAIT);
+            if fresh
+                && peer
                     .beacon_at
                     .is_none_or(|t| now.saturating_duration_since(t) >= BEACON_EVERY)
-                {
-                    peer.beacon_at = Some(now);
-                    let mut header = peer.seq.stamp(wire::Kind::Latest);
-                    header.sent_ms = sent_ms;
-                    let _ = engine.send(Command::Send {
-                        peer: address.clone(),
-                        content: wire::encode(wire::Kind::Latest, header, &[]),
-                        mode: SendMode::Telemetry {
-                            fallback_ttl_ms: None,
-                        },
-                    });
-                }
+            {
+                peer.beacon_at = Some(now);
+                let mut header = peer.seq.stamp(wire::Kind::Latest);
+                header.sent_ms = sent_ms;
+                let _ = engine.send(Command::Send {
+                    peer: address.clone(),
+                    content: wire::encode(wire::Kind::Latest, header, &[]),
+                    mode: SendMode::Telemetry {
+                        fallback_ttl_ms: None,
+                    },
+                });
+            }
+            if wait_for_clock(peer.linked_at, known, now) {
+                // Nothing is lost by waiting: frames stay queued here.
                 continue;
             }
             // The SDK's expiry is judged by the receiver's clock: allow for
@@ -497,6 +502,13 @@ pub async fn run(config: Config) -> Result<()> {
                         }
                     }
                     Output::SessionReady(p) => {
+                        // Nothing reaches the peer before its session is
+                        // ready, so the wait for its clock counts from here.
+                        if let Some(peer) = state.peers.get_mut(&p) {
+                            if peer.linked {
+                                peer.linked_at = Some(now);
+                            }
+                        }
                         debug!(peer = %p, "session ready");
                     }
                     Output::SendFailed { peer, reason } => {
