@@ -12,7 +12,7 @@ use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
 use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
-use crate::mesh::streams::{send_buffer_for, Admission, LinkEvent, Streams};
+use crate::mesh::streams::{Admission, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
 use crate::reorder::{next_session, Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
@@ -408,7 +408,6 @@ pub async fn run(config: Config) -> Result<()> {
         config.mesh.max_streams,
         engine.commands.clone(),
         link_tx,
-        send_buffer_for(config.traffic.max_bytes_per_sec),
     );
     if let Some(listen) = config.mesh.listen {
         let listener = tokio::net::TcpListener::bind(listen)

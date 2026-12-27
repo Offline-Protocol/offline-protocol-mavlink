@@ -174,9 +174,9 @@ could measure.
   values until there is room, so commands do not wait behind old
   telemetry. This is working as intended; lower `max_bytes_per_sec` toward
   what the link carries if you want steadier telemetry.
-- **Latency grows over minutes.** The bridge keeps the kernel's send
-  buffer for a peer stream small (about half a second of the budget) and
-  holds telemetry back when it is full, so this should not happen from
+- **Latency grows over minutes.** On Linux the bridge lets the kernel keep
+  at most 4 KB of unsent data per peer stream (`TCP_NOTSENT_LOWAT`) and
+  holds telemetry back when more is waiting, so this should not happen from
   telemetry. If it does, a reliable backlog is the cause (see the first
   item), or the SDK is relaying other traffic through this stream.
 - **`endpoint_overflow` rising.** A local endpoint cannot keep up, usually a

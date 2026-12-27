@@ -62,20 +62,15 @@ const RACE: Duration = Duration::from_secs(3);
 const LIVE: Duration = Duration::from_secs(10);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
-/// The kernel send buffer asked for per peer stream: a quarter of a second
-/// of the budget (Linux doubles what is asked, so about half a second), at
-/// least [`MIN_SEND_BUFFER`]. The default buffer holds seconds of data on a
-/// slow link: telemetry in it can no longer be replaced by newer values, and
-/// commands wait behind it (9 s in one CI run at 20 % loss and 300 ms delay).
-/// With a small buffer the backlog stays in this bridge's write queue,
-/// where [`Streams::backlog`] sees it and the scheduler holds telemetry
-/// back (see `crate::bridge`).
-pub fn send_buffer_for(bytes_per_sec: u64) -> usize {
-    ((bytes_per_sec / 4) as usize).clamp(MIN_SEND_BUFFER, 1 << 20)
-}
-
-/// Smallest send buffer asked for (Linux's own floor is 4608 bytes).
-pub const MIN_SEND_BUFFER: usize = 2304;
+/// Most data not yet sent that the kernel keeps for a peer stream (Linux
+/// `TCP_NOTSENT_LOWAT`). By default the kernel buffers seconds of data on a
+/// slow link (22 s in one CI run at 16 kbit/s): telemetry in it can no
+/// longer be replaced by newer values, and commands wait behind it. With
+/// this limit the backlog stays in this bridge's write queue, where
+/// [`Streams::backlog`] sees it and the scheduler holds telemetry back (see
+/// `crate::bridge`). Data in flight is not limited, so throughput and TCP's
+/// loss recovery are unchanged.
+pub const NOTSENT_LOWAT: usize = 4096;
 
 /// A stream's write queue, and how many bytes are in it.
 #[derive(Clone)]
@@ -160,8 +155,6 @@ struct Inner {
     next_conn: AtomicU64,
     engine: std::sync::mpsc::Sender<Command>,
     links: mpsc::UnboundedSender<LinkEvent>,
-    /// Kernel send buffer for each stream (see [`send_buffer_for`]).
-    send_buffer: usize,
 }
 
 /// What claiming an address decided.
@@ -202,7 +195,6 @@ impl Streams {
         max_streams: usize,
         engine: std::sync::mpsc::Sender<Command>,
         links: mpsc::UnboundedSender<LinkEvent>,
-        send_buffer: usize,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -214,7 +206,6 @@ impl Streams {
                 next_conn: AtomicU64::new(1),
                 engine,
                 links,
-                send_buffer,
             }),
         }
     }
@@ -244,8 +235,8 @@ impl Streams {
     }
 
     /// Bytes waiting in the write queue of the stream holding `to` (0 if no
-    /// stream holds it). The kernel buffer is kept small (see
-    /// [`send_buffer_for`]), so on a link slower than what is sent, this is
+    /// stream holds it). The kernel keeps little unsent data (see
+    /// [`NOTSENT_LOWAT`]), so on a link slower than what is sent, this is
     /// where the backlog builds.
     pub fn backlog(&self, to: &str) -> usize {
         let t = self.inner.table.lock().expect("stream table");
@@ -384,7 +375,7 @@ impl Streams {
             debug!(%remote, "stream refused: limits reached");
             return None;
         };
-        tune(&socket, self.inner.send_buffer);
+        tune(&socket);
         let (mut rd, mut wr) = socket.into_split();
 
         // Preamble first, in both directions.
@@ -586,7 +577,7 @@ fn next_backoff(backoff: Duration) -> Duration {
     (backoff * 2).min(MAX_BACKOFF)
 }
 
-fn tune(socket: &TcpStream, send_buffer: usize) {
+fn tune(socket: &TcpStream) {
     let _ = socket.set_nodelay(true);
     let sock = socket2::SockRef::from(socket);
     let keepalive = socket2::TcpKeepalive::new()
@@ -597,8 +588,35 @@ fn tune(socket: &TcpStream, send_buffer: usize) {
     let _ = sock.set_tcp_keepalive(&keepalive);
     #[cfg(target_os = "linux")]
     let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
-    if let Err(e) = sock.set_send_buffer_size(send_buffer) {
-        debug!(error = %e, "cannot set the peer stream's send buffer");
+    #[cfg(target_os = "linux")]
+    if let Err(e) = set_notsent_lowat(socket, NOTSENT_LOWAT) {
+        debug!(error = %e, "cannot set TCP_NOTSENT_LOWAT on a peer stream");
+    }
+}
+
+/// Sets `TCP_NOTSENT_LOWAT`, which neither the standard library, tokio,
+/// socket2 nor nix offer. This is the crate's only `unsafe`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn set_notsent_lowat(socket: &TcpStream, bytes: usize) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let value: libc::c_int = bytes.min(i32::MAX as usize) as libc::c_int;
+    // SAFETY: `socket` owns an open TCP socket descriptor for the whole
+    // call; the option value points to a live c_int and the length passed
+    // is its size; setsockopt only reads it.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&value as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -627,15 +645,7 @@ mod tests {
             relay: HashSet::new(),
             any: true,
         };
-        Streams::new(
-            local.to_string(),
-            vec![7; 96],
-            admission,
-            16,
-            engine,
-            links,
-            MIN_SEND_BUFFER,
-        )
+        Streams::new(local.to_string(), vec![7; 96], admission, 16, engine, links)
     }
 
     fn claim(s: &Streams, conn: u64, dialed: bool, now: Instant) -> (Claim, watch::Receiver<bool>) {
@@ -667,13 +677,6 @@ mod tests {
         queued.fetch_sub(body.len(), Ordering::Relaxed);
         assert_eq!(s.backlog("off1a"), 200);
         assert_eq!(s.backlog("off1c"), 0);
-    }
-
-    #[test]
-    fn the_send_buffer_follows_the_budget() {
-        assert_eq!(send_buffer_for(16_000), 4_000);
-        assert_eq!(send_buffer_for(256), MIN_SEND_BUFFER);
-        assert_eq!(send_buffer_for(u64::MAX), 1 << 20);
     }
 
     #[test]
@@ -778,7 +781,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let at = listener.local_addr().expect("addr");
         let c = TcpStream::connect(at).await.expect("connect");
-        tune(&c, MIN_SEND_BUFFER);
+        tune(&c);
         let t = socket2::SockRef::from(&c)
             .tcp_user_timeout()
             .expect("read option");
