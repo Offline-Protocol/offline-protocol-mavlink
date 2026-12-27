@@ -75,6 +75,23 @@ class Check:
                 return msg
         return None
 
+    def arm(self):
+        """Arm, and wait for a HEARTBEAT that shows it."""
+        ok = False
+        t_arm = time.time()
+        while time.time() - t_arm < 120:
+            ack, ms = self.command(M.MAV_CMD_COMPONENT_ARM_DISARM, [1, 0, 0, 0, 0, 0, 0], name="arm")
+            if ack and ack.result == M.MAV_RESULT_ACCEPTED:
+                self.results.setdefault("arm_ack_ms", round(ms))
+                ok = True
+                break
+            time.sleep(3)
+        if not ok:
+            self.fail("arming not accepted")
+        if not self.recv("HEARTBEAT", 15, lambda h: h.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED):
+            self.fail("HEARTBEAT never showed armed")
+        log("HEARTBEAT shows armed")
+
     def command(self, cmd, params, timeout=10, tries=3, name=""):
         for attempt in range(tries):
             sent = time.time()
@@ -131,24 +148,25 @@ class Check:
             self.fail("HEARTBEAT never showed GUIDED")
         log("HEARTBEAT shows GUIDED")
 
-        ok = False
-        t_arm = time.time()
-        while time.time() - t_arm < 120:
-            ack, ms = self.command(M.MAV_CMD_COMPONENT_ARM_DISARM, [1, 0, 0, 0, 0, 0, 0], name="arm")
+        # ArduCopter disarms itself about 10 s after arming if it has not
+        # taken off (DISARM_DELAY). Over the lossy link one extra TCP
+        # retransmission timeout can make arm, the armed HEARTBEAT and the
+        # takeoff take that long, and the takeoff is refused with
+        # MAV_RESULT_FAILED (seen in CI: takeoff acknowledged 6.3 s after it
+        # was sent). A pilot re-arms and tries again, so the check does too,
+        # and reports how often it had to.
+        for attempt in range(1, 4):
+            self.arm()
+            ack, ms = self.command(M.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, 10], name="takeoff")
             if ack and ack.result == M.MAV_RESULT_ACCEPTED:
-                self.results["arm_ack_ms"] = round(ms)
-                ok = True
                 break
-            time.sleep(3)
-        if not ok:
-            self.fail("arming not accepted")
-        if not self.recv("HEARTBEAT", 15, lambda h: h.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED):
-            self.fail("HEARTBEAT never showed armed")
-        log("HEARTBEAT shows armed")
-
-        ack, ms = self.command(M.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, 10], name="takeoff")
-        if not ack or ack.result != M.MAV_RESULT_ACCEPTED:
-            self.fail("takeoff not accepted: %s" % (ack.result if ack else "no ack"))
+            hb = self.recv("HEARTBEAT", 10, lambda h: h.type != M.MAV_TYPE_GCS)
+            disarmed = hb is not None and not (hb.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
+            if not disarmed or attempt == 3:
+                self.fail("takeoff not accepted: %s" % (ack.result if ack else "no ack"))
+            log("takeoff refused (%s): the vehicle disarmed itself before it arrived; arming again"
+                % (ack.result if ack else "no ack"))
+        self.results["takeoff_attempts"] = attempt
         self.results["takeoff_ack_ms"] = round(ms)
         pos = self.recv("GLOBAL_POSITION_INT", 60, lambda p: p.relative_alt > 5000)
         if not pos:
