@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::clock::{PeerClock, WARN_MS};
+use crate::clock::{wait_for_clock, PeerClock, WallWatch, WARN_MS};
 use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
@@ -53,6 +53,8 @@ struct Peer {
     clock: PeerClock,
     /// Clock offset last warned about.
     clock_warned: Option<i64>,
+    /// When the current stream to this peer came up.
+    linked_at: Option<Instant>,
 }
 
 fn wall_ms() -> u64 {
@@ -76,6 +78,7 @@ struct State {
     session: u64,
     reorder_hold: Duration,
     counters: Counters,
+    wall: WallWatch,
 }
 
 impl State {
@@ -91,6 +94,7 @@ impl State {
                 reorder: Reorder::new(hold),
                 clock: PeerClock::default(),
                 clock_warned: None,
+                linked_at: None,
             })
     }
 
@@ -234,7 +238,21 @@ impl State {
             self.deliver(&from, frames, now);
         }
         let sent_ms = wall_ms();
+        if let Some(jump) = self.wall.check(now, sent_ms) {
+            warn!(
+                jump_ms = jump,
+                "this bridge's clock jumped; peer clock estimates moved with it"
+            );
+            for peer in self.peers.values_mut() {
+                peer.clock.shift(-jump);
+            }
+        }
         for (address, peer) in self.peers.iter_mut() {
+            let known = peer.clock.ahead_ms(now).is_some();
+            if wait_for_clock(peer.linked_at, known, now) {
+                // Nothing is lost by waiting: frames stay queued here.
+                continue;
+            }
             // The SDK's expiry is judged by the receiver's clock: allow for
             // how far ahead it is (see crate::clock).
             let allowance = peer.clock.expiry_allowance_ms(now);
@@ -415,6 +433,7 @@ pub async fn run(config: Config) -> Result<()> {
         session,
         reorder_hold: Duration::from_millis(t.reorder_hold_ms),
         counters: Counters::default(),
+        wall: WallWatch::default(),
     };
     for a in &allowed {
         state.peer(a, now);
@@ -475,10 +494,15 @@ pub async fn run(config: Config) -> Result<()> {
                 match link {
                     // Only MAVLink peers are tracked; a relay's stream is
                     // the SDK's business.
-                    LinkEvent::Up(p) if state.admission.admits(&p) => state.peer(&p, now).linked = true,
+                    LinkEvent::Up(p) if state.admission.admits(&p) => {
+                        let peer = state.peer(&p, now);
+                        peer.linked = true;
+                        peer.linked_at = Some(now);
+                    }
                     LinkEvent::Down(p) => {
                         if let Some(peer) = state.peers.get_mut(&p) {
                             peer.linked = false;
+                            peer.linked_at = None;
                         }
                     }
                     LinkEvent::Up(_) => {}

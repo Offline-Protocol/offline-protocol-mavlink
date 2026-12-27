@@ -27,6 +27,9 @@ pub const WINDOW: Duration = Duration::from_secs(60);
 /// make this bridge keep resending a message for days.
 pub const MAX_AHEAD_MS: u64 = 24 * 3600 * 1000;
 
+/// Longest a reliable send waits for a newly linked peer's clock.
+pub const CLOCK_WAIT: Duration = Duration::from_secs(3);
+
 /// Offsets smaller than this are not worth a warning.
 pub const WARN_MS: i64 = 2_000;
 
@@ -96,11 +99,57 @@ impl PeerClock {
         self.since.is_some_and(|t| now.duration_since(t) >= SETTLE)
     }
 
+    /// Moves every sample by `delta_ms`: when this bridge's own wall clock
+    /// jumps by `d`, every peer's lead over it changes by `-d` at once, long
+    /// before the peer's next batch shows it.
+    pub fn shift(&mut self, delta_ms: i64) {
+        for (_, v) in self.buckets.iter_mut() {
+            *v = v.saturating_add(delta_ms);
+        }
+        if let Some(v) = self.last.as_mut() {
+            *v = v.saturating_add(delta_ms);
+        }
+    }
+
     /// What to add to an expiry for this peer: its lead, if it is ahead.
     pub fn expiry_allowance_ms(&mut self, now: Instant) -> u64 {
         self.ahead_ms(now)
             .map_or(0, |v| (v.max(0) as u64).min(MAX_AHEAD_MS))
     }
+}
+
+/// A wall clock change at least this large between two checks is a jump.
+pub const JUMP_MS: i64 = 1_000;
+
+/// Watches this bridge's own wall clock against the monotonic clock, so a
+/// clock that is set (by hand, by NTP or GPS arriving late, by an RTC with
+/// a flat battery) is noticed at once.
+#[derive(Debug, Default)]
+pub struct WallWatch {
+    anchor: Option<(Instant, u64)>,
+}
+
+impl WallWatch {
+    /// Returns how far the wall clock jumped since the last call, if it moved
+    /// by at least [`JUMP_MS`] more or less than the monotonic clock did.
+    pub fn check(&mut self, now: Instant, wall_ms: u64) -> Option<i64> {
+        let jump = self.anchor.and_then(|(at, wall)| {
+            let expected = wall as i64 + now.saturating_duration_since(at).as_millis() as i64;
+            let d = wall_ms as i64 - expected;
+            (d.abs() >= JUMP_MS).then_some(d)
+        });
+        self.anchor = Some((now, wall_ms));
+        jump
+    }
+}
+
+/// Whether reliable sends to a peer should wait for its clock: it is linked,
+/// no batch from it has shown its clock yet, and it linked less than
+/// [`CLOCK_WAIT`] ago. Without this, the first commands and status texts to
+/// a peer whose clock is ahead by more than their expiry are dropped by the
+/// peer's SDK on arrival.
+pub fn wait_for_clock(linked_at: Option<Instant>, known: bool, now: Instant) -> bool {
+    !known && linked_at.is_some_and(|t| now.saturating_duration_since(t) < CLOCK_WAIT)
 }
 
 #[cfg(test)]
@@ -177,5 +226,62 @@ mod tests {
         let mut c = PeerClock::default();
         c.sample(1, u64::MAX / 4, 1_000, t0);
         assert_eq!(c.expiry_allowance_ms(t0), MAX_AHEAD_MS);
+    }
+
+    #[test]
+    fn a_jump_of_our_own_clock_is_seen_and_moves_every_estimate() {
+        let t0 = Instant::now();
+        let mut w = WallWatch::default();
+        assert_eq!(w.check(t0, 1_000_000), None);
+        // Ordinary drift and scheduling noise is not a jump.
+        assert_eq!(w.check(t0 + Duration::from_secs(1), 1_001_150), None);
+        assert_eq!(w.check(t0 + Duration::from_secs(2), 1_002_000), None);
+        // The wall clock is set back 30 s.
+        let j = w.check(t0 + Duration::from_secs(3), 1_003_000 - 30_000);
+        assert!(j.is_some_and(|d| (d + 30_000).abs() < 100), "{j:?}");
+        // Then 10 minutes forward.
+        let j = w.check(t0 + Duration::from_secs(4), 1_004_000 - 30_000 + 600_000);
+        assert!(j.is_some_and(|d| (d - 600_000).abs() < 100), "{j:?}");
+        assert_eq!(
+            w.check(t0 + Duration::from_secs(5), 1_005_000 - 30_000 + 600_000),
+            None
+        );
+
+        // A peer level with us; then our clock goes back 30 s, so the peer is
+        // now 30 s ahead of us. Its next batch may be a second away, and
+        // anything sent meanwhile needs the 30 s allowance already.
+        let mut c = PeerClock::default();
+        c.sample(1, 1_000_000, 1_000_000, t0);
+        c.shift(30_000);
+        assert_eq!(c.ahead_ms(t0), Some(30_000));
+        assert_eq!(c.expiry_allowance_ms(t0), 30_000);
+        // And the kept estimate moves too.
+        let mut c = PeerClock::default();
+        c.sample(1, 1_000_000, 1_000_000, t0);
+        let later = t0 + WINDOW * 2;
+        assert_eq!(c.ahead_ms(later), Some(0));
+        c.shift(-5_000);
+        assert_eq!(c.ahead_ms(later), Some(-5_000));
+    }
+
+    #[test]
+    fn reliable_sends_wait_briefly_for_a_new_peers_clock() {
+        let t0 = Instant::now();
+        // Not linked yet: nothing to wait for (the SDK holds the message).
+        assert!(!wait_for_clock(None, false, t0));
+        // Linked, clock not seen yet: wait, but only for CLOCK_WAIT.
+        assert!(wait_for_clock(
+            Some(t0),
+            false,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(wait_for_clock(
+            Some(t0),
+            false,
+            t0 + CLOCK_WAIT - Duration::from_millis(1)
+        ));
+        assert!(!wait_for_clock(Some(t0), false, t0 + CLOCK_WAIT));
+        // Clock seen: never wait.
+        assert!(!wait_for_clock(Some(t0), true, t0));
     }
 }
