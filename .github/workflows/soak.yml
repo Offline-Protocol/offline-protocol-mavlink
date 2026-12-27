@@ -1,0 +1,55 @@
+name: soak
+
+# The long soak: two bridges over a link with 20 ms delay and 1% loss, a
+# vehicle sending 100 extra telemetry values a second over 300 keys, a
+# ground station sending a command every 2 s, for the given minutes. Fails
+# if memory, open files or queues keep growing, or if any promise of the
+# short runs breaks (tests/e2e/soak.sh). A 3-minute version runs on every
+# pull request in the chaos workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long to run (at least 20 for a release)"
+        default: "25"
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: soak (${{ github.event.inputs.minutes || '25' }} minutes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: Soak
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/soak.sh target/release/op-mavlink "${{ github.event.inputs.minutes || '25' }}"
+      - name: Report
+        if: always()
+        run: cat "${{ runner.temp }}"/e2e/report-*.json 2>/dev/null || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/*.jsonl
+            ${{ runner.temp }}/e2e/*.json
+          retention-days: 14

@@ -9,6 +9,10 @@
 //!    budget remains, the one waiting longest first. A frame that arrives
 //!    before the previous value of the same key was sent replaces it.
 //! 3. A latest-class value older than `max_age` is discarded unsent.
+//!    At most [`MAX_LATEST_KEYS`] values wait per peer, and frames with
+//!    message ids outside the dialect (never CRC-checked; line noise parses
+//!    as those) start new keys only while fewer than [`MAX_UNCHECKED_KEYS`]
+//!    wait, and go after checked ones when the budget is shared out.
 //! 4. A signed latest-class value that a newer frame from the same sender has
 //!    overtaken (the newer one is going now, this one still waits for its
 //!    rate interval or for budget) is not sent later, because a signing
@@ -88,6 +92,22 @@ pub struct QueueStats {
     pub frames_out: u64,
     /// Bytes of frames handed to the SDK.
     pub bytes_out: u64,
+    /// Latest-class frames refused because the table was full.
+    pub keys_refused: u64,
+}
+
+/// Most latest-class values waiting per peer.
+pub const MAX_LATEST_KEYS: usize = 4096;
+
+/// A frame with a message id outside the dialect (unchecked, and what line
+/// noise parses as) starts a new key only while fewer than this many values
+/// wait, so noise never fills the table.
+pub const MAX_UNCHECKED_KEYS: usize = 512;
+
+/// Whether a message id is outside the bundled dialect, so its frames were
+/// never CRC-checked.
+fn unchecked(msgid: u32) -> bool {
+    crate::frame::crc_extra(msgid).is_none()
 }
 
 struct Pending {
@@ -138,6 +158,17 @@ impl PeerQueue {
     /// Offers a latest-class frame, replacing any unsent value for its key.
     pub fn push_latest(&mut self, key: LatestKey, bytes: Vec<u8>, now: Instant) {
         self.stats.latest_in += 1;
+        if !self.latest.contains_key(&key) {
+            let cap = if unchecked(key.msgid) {
+                MAX_UNCHECKED_KEYS
+            } else {
+                MAX_LATEST_KEYS
+            };
+            if self.latest.len() >= cap {
+                self.stats.keys_refused += 1;
+                return;
+            }
+        }
         self.seq += 1;
         let seq = self.seq;
         if self
@@ -216,16 +247,17 @@ impl PeerQueue {
         self.stats.expired += (before - self.latest.len()) as u64;
 
         if self.tokens > 0.0 && !self.latest.is_empty() {
-            // Due keys, the one waiting longest first. `None` (never sent)
-            // sorts before every time.
-            let mut due: Vec<(Option<Instant>, LatestKey)> = self
+            // Due keys: checked message ids before unchecked ones (which is
+            // what noise parses as), then the one waiting longest first.
+            // `None` (never sent) sorts before every time.
+            let mut due: Vec<(bool, Option<Instant>, LatestKey)> = self
                 .latest
                 .keys()
                 .filter_map(|k| {
                     let interval = Duration::from_millis(policy.interval_ms(k.msgid)?);
                     match self.last_sent.get(k) {
                         Some(t) if now.saturating_duration_since(*t) < interval => None,
-                        last => Some((last.copied(), k.clone())),
+                        last => Some((unchecked(k.msgid), last.copied(), k.clone())),
                     }
                 })
                 .collect();
@@ -233,7 +265,7 @@ impl PeerQueue {
 
             let mut size = 0usize;
             let mut budget = self.tokens - MESSAGE_OVERHEAD as f64;
-            for (_, key) in due {
+            for (_, _, key) in due {
                 let len = self.latest[&key].bytes.len() + 2;
                 let cost = (len as f64) * 4.0 / 3.0;
                 if cost > budget {

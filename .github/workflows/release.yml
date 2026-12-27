@@ -63,7 +63,7 @@ jobs:
           rm "dist/$name/docs/RELEASE-CHECKLIST.md"
           # The test scripts the quickstart uses (fake vehicle, SITL check).
           mkdir -p "dist/$name/tests/e2e"
-          cp tests/e2e/fake_pair.py tests/e2e/sitl_check.py "dist/$name/tests/e2e/"
+          cp tests/e2e/fake_pair.py tests/e2e/sitl_check.py tests/e2e/quickstart.sh "dist/$name/tests/e2e/"
           cp packaging/op-mavlink.service packaging/op-mavlink.toml "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cargo deb --no-build --no-strip --target ${{ matrix.target }} --output "dist/"
@@ -76,6 +76,7 @@ jobs:
           dpkg-deb -c dist/*.deb | tee deb.txt
           if grep -q RELEASE-CHECKLIST tar.txt deb.txt; then echo "internal checklist shipped"; exit 1; fi
           grep -q "tests/e2e/fake_pair.py" tar.txt
+          grep -q "tests/e2e/quickstart.sh" tar.txt
           grep -q "usr/share/doc/op-mavlink/INTEGRATION.md" deb.txt
           ls dist/op-mavlink_*-1_${{ matrix.deb_arch }}.deb
       - name: Install and run the amd64 package
@@ -96,6 +97,15 @@ jobs:
           sudo journalctl -u op-mavlink --no-pager | tail -n 20
           sudo journalctl -u op-mavlink --no-pager | grep -q "engine started"
           sudo systemctl stop op-mavlink
+      - name: Run the README quickstart from the tarball
+        if: matrix.deb_arch == 'amd64'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q pymavlink
+          rm -rf "$RUNNER_TEMP/qs" && mkdir -p "$RUNNER_TEMP/qs"
+          tar -C "$RUNNER_TEMP/qs" -xzf dist/op-mavlink-*-linux-x86_64.tar.gz
+          cd "$RUNNER_TEMP"/qs/op-mavlink-*-linux-x86_64
+          tests/e2e/quickstart.sh ./op-mavlink "$RUNNER_TEMP/venv/bin/python"
       - name: Install the arm package in an emulated Debian
         if: matrix.deb_arch != 'amd64'
         run: |

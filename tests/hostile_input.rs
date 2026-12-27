@@ -994,3 +994,62 @@ fn line_noise_does_not_move_routes() {
     let t = r.route(&vehicle, (255, 190), &[0, 1], now);
     assert_eq!(t.endpoints, vec![0]);
 }
+
+/// Line noise and random datagrams parse as frames with message ids outside
+/// the dialect and random sender ids, so each one is a new telemetry key. A
+/// steady stream of them must neither grow the latest-value table without
+/// bound nor take the budget from the real telemetry.
+#[test]
+fn noise_cannot_crowd_out_real_telemetry() {
+    let mut rng = Rng::new(0x6e6f_6973_6522);
+    let policy = Policy::new(2.0, 1.0, true);
+    let limits = Limits {
+        bytes_per_sec: 16_000,
+        max_batch_bytes: 4096,
+        reliable_cap: 1000,
+        max_age: Duration::from_secs(3),
+    };
+    let attitude = encode(
+        &MavMessage::ATTITUDE(Default::default()),
+        1,
+        1,
+        0,
+        MavlinkVersion::V2,
+    );
+    let att_frame = parse_one(&attitude).expect("attitude parses");
+    let t0 = Instant::now();
+    let mut q = PeerQueue::new(limits, t0);
+    let mut attitude_out = 0usize;
+    let mut most_waiting = 0usize;
+    // 10 s of flushes every 20 ms, 200 noise frames (10,000 a second) and
+    // one ATTITUDE per flush.
+    for step in 0..500u64 {
+        let now = t0 + Duration::from_millis(step * 20);
+        for _ in 0..200 {
+            let len = rng.below(40);
+            let msgid = 0x00F0_0000 + rng.below(0x1_0000) as u32;
+            let mut f = vec![STX_V2, len as u8, 0, 0, 0, rng.byte(), rng.byte()];
+            f.extend_from_slice(&msgid.to_le_bytes()[..3]);
+            for _ in 0..len + 2 {
+                f.push(rng.byte());
+            }
+            let frame = parse_one(&f).expect("noise frame parses");
+            assert!(!frame.known);
+            q.push_latest(LatestKey::of(&frame), f, now);
+        }
+        q.push_latest(LatestKey::of(&att_frame), attitude.clone(), now);
+        most_waiting = most_waiting.max(q.latest_len());
+        for b in q.poll(now, &policy) {
+            attitude_out += b.frames.iter().filter(|f| **f == attitude).count();
+        }
+    }
+    assert!(
+        most_waiting <= 4096,
+        "{most_waiting} telemetry values waiting at once"
+    );
+    // 2 Hz for 10 s.
+    assert!(
+        attitude_out >= 18,
+        "only {attitude_out} ATTITUDE frames left in 10 s (2 Hz owed)"
+    );
+}

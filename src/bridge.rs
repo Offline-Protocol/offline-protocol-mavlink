@@ -344,6 +344,7 @@ impl State {
                 latest_waiting = p.queue.latest_len(),
                 coalesced = s.coalesced,
                 expired = s.expired,
+                keys_refused = s.keys_refused,
                 overtaken = s.overtaken,
                 frames_out = s.frames_out,
                 bytes_out = s.bytes_out,

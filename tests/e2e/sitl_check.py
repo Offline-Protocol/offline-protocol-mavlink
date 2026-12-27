@@ -174,15 +174,25 @@ class Check:
         # Upload.
         self.m.mav.mission_count_send(1, 1, len(items), M.MAV_MISSION_TYPE_MISSION)
         sent = set()
-        end = time.time() + 60
+        end = time.time() + 90
         result = None
+        quiet = 0
         while time.time() < end:
             msg = self.recv(["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"], 5)
             if msg is None:
-                # Our MISSION_COUNT or the vehicle's request may be lost; restart.
-                if not sent:
+                quiet += 1
+                # Our MISSION_COUNT or the vehicle's request may be lost:
+                # start again. Once items have gone, ArduPilot gives up on a
+                # transfer that stalls for a few seconds, so after 10 s with
+                # nothing, start the whole upload again, as ground stations
+                # do.
+                if not sent or quiet >= 2:
+                    if sent:
+                        self.results["mission_upload_restarts"] = self.results.get("mission_upload_restarts", 0) + 1
                     self.m.mav.mission_count_send(1, 1, len(items), M.MAV_MISSION_TYPE_MISSION)
+                    quiet = 0
                 continue
+            quiet = 0
             if msg.get_type() == "MISSION_ACK":
                 if msg.type == M.MAV_MISSION_INVALID_SEQUENCE:
                     # ArduPilot asks again for an item it has not heard
