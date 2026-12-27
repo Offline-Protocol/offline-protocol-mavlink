@@ -21,6 +21,8 @@ use crate::wire;
 
 /// How long a learned route stays valid without traffic.
 const ROUTE_TTL: Duration = Duration::from_secs(60);
+/// How often a bridge waiting for a new peer's clock sends it its own.
+const BEACON_EVERY: Duration = Duration::from_millis(250);
 
 /// Bridge-wide counters.
 #[derive(Debug, Default, Clone, Copy)]
@@ -55,6 +57,8 @@ struct Peer {
     clock_warned: Option<i64>,
     /// When the current stream to this peer came up.
     linked_at: Option<Instant>,
+    /// When a clock beacon last went to this peer.
+    beacon_at: Option<Instant>,
 }
 
 fn wall_ms() -> u64 {
@@ -95,6 +99,7 @@ impl State {
                 clock: PeerClock::default(),
                 clock_warned: None,
                 linked_at: None,
+                beacon_at: None,
             })
     }
 
@@ -250,7 +255,25 @@ impl State {
         for (address, peer) in self.peers.iter_mut() {
             let known = peer.clock.ahead_ms(now).is_some();
             if wait_for_clock(peer.linked_at, known, now) {
-                // Nothing is lost by waiting: frames stay queued here.
+                // Nothing is lost by waiting: frames stay queued here. The
+                // peer may be waiting for our clock too, so tell it with an
+                // empty telemetry batch, which carries the clock and nothing
+                // else.
+                if peer
+                    .beacon_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= BEACON_EVERY)
+                {
+                    peer.beacon_at = Some(now);
+                    let mut header = peer.seq.stamp(wire::Kind::Latest);
+                    header.sent_ms = sent_ms;
+                    let _ = engine.send(Command::Send {
+                        peer: address.clone(),
+                        content: wire::encode(wire::Kind::Latest, header, &[]),
+                        mode: SendMode::Telemetry {
+                            fallback_ttl_ms: None,
+                        },
+                    });
+                }
                 continue;
             }
             // The SDK's expiry is judged by the receiver's clock: allow for
