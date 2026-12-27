@@ -1,0 +1,53 @@
+name: release check
+
+# Downloads a published release's assets into an empty directory, checks
+# them against SHA256SUMS, installs the amd64 package and runs the README
+# quickstart from the x86_64 tarball, exactly as a user would.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to check, for example v0.1.2"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check ${{ github.event.release.tag_name || github.event.inputs.tag }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rel" && cd "$RUNNER_TEMP/rel"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
+          ls -l
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rel"
+          sha256sum -c SHA256SUMS
+          test "$(grep -c . SHA256SUMS)" -eq "$(ls | grep -vc '^SHA256SUMS$')"
+      - name: Install the amd64 package
+        run: |
+          set -euo pipefail
+          sudo dpkg -i "$RUNNER_TEMP"/rel/op-mavlink_*_amd64.deb
+          op-mavlink --version
+          set -a; . <(sudo cat /etc/op-mavlink/store-key.env); set +a
+          sudo -E -u op-mavlink op-mavlink check -c /etc/op-mavlink/op-mavlink.toml
+      - name: README quickstart from the x86_64 tarball
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q pymavlink
+          mkdir -p "$RUNNER_TEMP/qs"
+          tar -C "$RUNNER_TEMP/qs" -xzf "$RUNNER_TEMP"/rel/op-mavlink-*-linux-x86_64.tar.gz
+          cd "$RUNNER_TEMP"/qs/op-mavlink-*-linux-x86_64
+          tests/e2e/quickstart.sh ./op-mavlink "$RUNNER_TEMP/venv/bin/python"
