@@ -239,13 +239,11 @@ case "$SCENARIO" in
             T0=$(now); stop_bridge ground KILL; sleep 3
             start ground bridge-ground "$BIN" run -c "$WORK/ground.toml"; T1=$(now); mark kill_ground "$T0" "$T1"
             sleep 40
-            # A bridge killed with frames in flight resends them when it
-            # comes back (the SDK stored them), after newer frames from the
-            # same sender were delivered, so a signing receiver rejects them
-            # as older. They were sent inside the kill window and are not
-            # owed; a handful per kill is expected. A signature that does not
-            # verify still fails the run.
-            CHECK=(--recovery 30 --max-old-sig "${KILL_MAX_OLD_SIG:-20}") ;;
+            # Frames in flight when a bridge is killed can arrive after newer
+            # ones once it is back (the SDK stored them), and a signing
+            # receiver rejects them as older. Those were sent inside the kill
+            # window and are not owed; chaos_tool reports them separately.
+            CHECK=(--recovery 30) ;;
   skew-ahead-50m|skew-behind-50m) sleep 60; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
   skew-ahead-3h) sleep 60; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
   skew-behind-3d) sleep 50
@@ -253,8 +251,8 @@ case "$SCENARIO" in
             grep -h -m1 "validity window" "$WORK/bridge-air.log" "$WORK/bridge-ground.log" | cut -c1-200 || true
             echo "+0" > "$WORK/faketime.rc"; T1=$(now); echo "vehicle bridge clock: set right at $T1"
             mark skew3d "$START" "$T1"
-            sleep 60
-            CHECK=(--recovery "${SKEW_RECOVERY_S:-60}" --settle 20 --max-ack-median-ms 1500) ;;
+            sleep 90
+            CHECK=(--recovery "${SKEW_RECOVERY_S:-30}" --settle 20 --max-ack-median-ms 1500) ;;
   clockjump) sleep 20
             echo "-30s" > "$WORK/faketime.rc"; echo "vehicle bridge clock: 30 s back at $(now)"
             sleep 40

@@ -66,8 +66,8 @@ def watch_signing(m, sink):
     matter: a signature that does not verify (the frame was changed on the
     way: signing is broken) and a timestamp not newer than one already
     accepted from that sender (the frame came after a newer one, or twice).
-    `sink(reason, msgid, n)` gets each rejection; `n` is the tick or command
-    number when the frame is one of ours."""
+    `sink(reason, msgid, n, src)` gets each rejection; `n` is the tick or
+    command number when the frame is one of ours."""
     mav = m.mav
     orig = mav.check_signature
 
@@ -88,7 +88,7 @@ def watch_signing(m, sink):
                 at = 28 if msgid == 76 else 0
                 body = payload + bytes(32)
                 n = struct.unpack("<H", body[at:at + 2])[0] - CMD_BASE
-            sink(reason, msgid, n)
+            sink(reason, msgid, n, src_system)
         return ok
 
     mav.check_signature = check
@@ -111,8 +111,8 @@ def vehicle(args):
              "attitude_sent": 0, "foreign_commands": 0, "sig_rejects": []}
     if args.signing:
         m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
-        watch_signing(m, lambda reason, msgid, n: stats["sig_rejects"].append(
-            {"t": round(time.time(), 3), "reason": reason, "msgid": msgid, "n": n}))
+        watch_signing(m, lambda reason, msgid, n, src: stats["sig_rejects"].append(
+            {"t": round(time.time(), 3), "reason": reason, "msgid": msgid, "n": n, "src": src}))
     last_hb = last_tick = last_save = 0.0
     next_att = time.time()
     att_dt = 1.0 / args.attitude_hz if args.attitude_hz > 0 else None
@@ -202,7 +202,7 @@ def gcs(args):
 
     if args.signing:
         m.setup_signing(KEY, sign_outgoing=True, allow_unsigned_callback=lambda *a: False)
-        watch_signing(m, lambda reason, msgid, n: ev(ev="sigreject", reason=reason, msgid=msgid, n=n))
+        watch_signing(m, lambda reason, msgid, n, src: ev(ev="sigreject", reason=reason, msgid=msgid, n=n, src=src))
 
     last_hb = last_cmd = last_sig = 0.0
     seq = args.first_command
@@ -382,6 +382,40 @@ def check(args):
         # Inside a declared outage, or within the recovery allowance after it.
         return any(s <= t <= e + args.recovery for _, s, e in windows)
 
+    owed_ticks, owed_cmds, vehicle_rejects = {}, {}, {}
+
+    def judge_rejects(who, key, rej):
+        """A signature that does not verify always fails. A frame rejected as
+        older than one already accepted arrived after a newer one from the
+        same sender: for a tick or command that was owed (sent outside every
+        declared outage) that is a loss and fails; for one sent during an
+        outage it is reported only; any other frame (telemetry, which the
+        bridge must drop once overtaken) counts against --max-old-sig."""
+        bad = [x for x in rej if x["reason"] == "bad_signature"]
+        old = [x for x in rej if x["reason"] == "old_timestamp"]
+        owed, excused_old, other = [], [], []
+        for x in old:
+            src, n = x.get("src"), x.get("n")
+            if n is not None and x["msgid"] == 253:
+                (owed if n in owed_ticks.get(src, set()) else excused_old).append(x)
+            elif n is not None and x["msgid"] in (76, 77):
+                tgt = src if x["msgid"] == 77 else int(key[1:]) if key.startswith("v") else src
+                (owed if n in owed_cmds.get(tgt, set()) else excused_old).append(x)
+            else:
+                other.append(x)
+        report[key + "_sig_bad"] = len(bad)
+        report[key + "_sig_old_owed"] = len(owed)
+        report[key + "_sig_old_in_outage"] = len(excused_old)
+        report[key + "_sig_old_other"] = len(other)
+        if bad:
+            fail("%s: %d signed frames arrived with a signature that does not verify" % (who, len(bad)))
+        if owed:
+            fail("%s rejected %d owed frames as older than one already accepted: %s" % (
+                who, len(owed), [(x["msgid"], x["n"]) for x in owed[:10]]))
+        if len(other) > args.max_old_sig:
+            fail("%s rejected %d other signed frames as older than one already accepted (limit %d): %s" % (
+                who, len(other), args.max_old_sig, [x["msgid"] for x in other[:10]]))
+
     if not evs:
         fail("no events recorded")
     t_start = min(e["t"] for e in evs) if evs else 0
@@ -441,6 +475,7 @@ def check(args):
                 # Ticks sent outside outages, at least a command TTL before
                 # the end, must have arrived.
                 due = [i for i, t in enumerate(sent_times) if not excused(t) and t < t_end - args.settle]
+                owed_ticks[v] = {i for i, t in enumerate(sent_times) if not excused(t)}
                 missing = [i for i in due if i not in set(ticks)]
                 r["ticks_due"] = len(due)
                 r["ticks_missing"] = len(missing)
@@ -451,6 +486,7 @@ def check(args):
                         v, len(missing), len(due), ratio, args.min_tick_ratio, missing[:10]))
         # Commands and acknowledgements.
         cmds = [e for e in evs if e["ev"] == "cmd" and e["dst"] == v]
+        owed_cmds[v] = {c["n"] for c in cmds if not excused(c["t"])}
         acks = [e for e in evs if e["ev"] == "ack" and e["src"] == v]
         ack_n = [a["n"] for a in acks]
         dup_acks = len(ack_n) - len(set(ack_n))
@@ -491,17 +527,7 @@ def check(args):
             if args.no_foreign and s.get("foreign_commands"):
                 fail("vehicle %d received %d commands addressed to another vehicle" % (v, s["foreign_commands"]))
             rej = s.get("sig_rejects", [])
-            bad = [x for x in rej if x["reason"] == "bad_signature"]
-            old = [x for x in rej if x["reason"] == "old_timestamp"]
-            r["vehicle_sig_bad"] = len(bad)
-            r["vehicle_sig_old"] = len(old)
-            if old:
-                r["vehicle_sig_old_frames"] = [(x["msgid"], x["n"]) for x in old[:20]]
-            if bad:
-                fail("vehicle %d: %d signed frames arrived with a signature that does not verify" % (v, len(bad)))
-            if len(old) > args.max_old_sig:
-                fail("vehicle %d rejected %d signed frames as older than one already accepted (limit %d): %s" % (
-                    v, len(old), args.max_old_sig, [(x["msgid"], x["n"]) for x in old[:10]]))
+            vehicle_rejects[v] = rej
             if s.get("badsig", 0) > len(rej):
                 fail("vehicle %d rejected %d signed frames for other reasons" % (v, s["badsig"] - len(rej)))
             if args.signing and not s.get("goodsig"):
@@ -509,6 +535,8 @@ def check(args):
             r["vehicle_goodsig"] = s.get("goodsig")
             r["vehicle_badsig"] = s.get("badsig")
         del foreign
+    for v, rej in vehicle_rejects.items():
+        judge_rejects("vehicle %d" % v, "v%d" % v, rej)
     sig = [e for e in evs if e["ev"] == "sig"]
     if args.signing:
         if not sig:
@@ -517,17 +545,7 @@ def check(args):
             report["gcs_goodsig"] = sig[-1]["good"]
             report["gcs_badsig"] = sig[-1]["bad"]
             rej = [e for e in evs if e["ev"] == "sigreject"]
-            bad = [e for e in rej if e["reason"] == "bad_signature"]
-            old = [e for e in rej if e["reason"] == "old_timestamp"]
-            report["gcs_sig_bad"] = len(bad)
-            report["gcs_sig_old"] = len(old)
-            if old:
-                report["gcs_sig_old_frames"] = [(e["msgid"], e["n"]) for e in old[:20]]
-            if bad:
-                fail("the ground station got %d signed frames whose signature does not verify" % len(bad))
-            if len(old) > args.max_old_sig:
-                fail("the ground station rejected %d signed frames as older than one already accepted (limit %d): %s" % (
-                    len(old), args.max_old_sig, [(e["msgid"], e["n"]) for e in old[:10]]))
+            judge_rejects("the ground station", "gcs", rej)
             if sig[-1]["bad"] > len(rej):
                 fail("the ground station rejected %d signed frames for other reasons" % (sig[-1]["bad"] - len(rej)))
             if not sig[-1]["good"]:
@@ -643,8 +661,9 @@ def main():
     c.add_argument("--report")
     c.add_argument("--signing", action="store_true")
     c.add_argument("--max-old-sig", type=int, default=0,
-                   help="signed frames each receiver may reject as older than one it already accepted "
-                        "(they arrived after a newer frame); a signature that does not verify always fails")
+                   help="signed frames other than ticks and commands that each receiver may reject as older "
+                        "than one it already accepted; owed ticks and commands and signatures that do not "
+                        "verify always fail")
     c.add_argument("--ticks", action="store_true")
     c.add_argument("--no-foreign", action="store_true")
     c.add_argument("--first-command", type=int, default=0)
