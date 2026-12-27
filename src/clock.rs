@@ -99,8 +99,17 @@ impl PeerClock {
         self.since.is_some_and(|t| now.duration_since(t) >= SETTLE)
     }
 
-    /// Moves every sample by `delta_ms` (stub).
-    pub fn shift(&mut self, _delta_ms: i64) {}
+    /// Moves every sample by `delta_ms`: when this bridge's own wall clock
+    /// jumps by `d`, every peer's lead over it changes by `-d` at once, long
+    /// before the peer's next batch shows it.
+    pub fn shift(&mut self, delta_ms: i64) {
+        for (_, v) in self.buckets.iter_mut() {
+            *v = v.saturating_add(delta_ms);
+        }
+        if let Some(v) = self.last.as_mut() {
+            *v = v.saturating_add(delta_ms);
+        }
+    }
 
     /// What to add to an expiry for this peer: its lead, if it is ahead.
     pub fn expiry_allowance_ms(&mut self, now: Instant) -> u64 {
@@ -109,20 +118,38 @@ impl PeerClock {
     }
 }
 
-/// Watches this bridge's own wall clock against the monotonic clock (stub).
+/// A wall clock change at least this large between two checks is a jump.
+pub const JUMP_MS: i64 = 1_000;
+
+/// Watches this bridge's own wall clock against the monotonic clock, so a
+/// clock that is set (by hand, by NTP or GPS arriving late, by an RTC with
+/// a flat battery) is noticed at once.
 #[derive(Debug, Default)]
-pub struct WallWatch {}
+pub struct WallWatch {
+    anchor: Option<(Instant, u64)>,
+}
 
 impl WallWatch {
-    /// Returns how far the wall clock jumped since the last call (stub).
-    pub fn check(&mut self, _now: Instant, _wall_ms: u64) -> Option<i64> {
-        None
+    /// Returns how far the wall clock jumped since the last call, if it moved
+    /// by at least [`JUMP_MS`] more or less than the monotonic clock did.
+    pub fn check(&mut self, now: Instant, wall_ms: u64) -> Option<i64> {
+        let jump = self.anchor.and_then(|(at, wall)| {
+            let expected = wall as i64 + now.saturating_duration_since(at).as_millis() as i64;
+            let d = wall_ms as i64 - expected;
+            (d.abs() >= JUMP_MS).then_some(d)
+        });
+        self.anchor = Some((now, wall_ms));
+        jump
     }
 }
 
-/// Whether reliable sends to a peer wait for its clock (stub).
-pub fn wait_for_clock(_linked_at: Option<Instant>, _known: bool, _now: Instant) -> bool {
-    false
+/// Whether reliable sends to a peer should wait for its clock: it is linked,
+/// no batch from it has shown its clock yet, and it linked less than
+/// [`CLOCK_WAIT`] ago. Without this, the first commands and status texts to
+/// a peer whose clock is ahead by more than their expiry are dropped by the
+/// peer's SDK on arrival.
+pub fn wait_for_clock(linked_at: Option<Instant>, known: bool, now: Instant) -> bool {
+    !known && linked_at.is_some_and(|t| now.saturating_duration_since(t) < CLOCK_WAIT)
 }
 
 #[cfg(test)]
