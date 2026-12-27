@@ -3,6 +3,95 @@
 All notable changes to op-mavlink are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-27
+
+Fixes found by new hostile-input tests and a new chaos suite (impaired
+links, outages, restarts, clock skew and jumps, floods, fuzzing, four
+bridges, a soak, ArduPilot SITL over lossy and slow links). The batch
+format is unchanged, and a 0.1.1 bridge sends its stream handshake first in
+both directions, which 0.1.2 accepts; no mixed pair has run in CI, so
+upgrade every bridge of a deployment together.
+
+### Fixed
+
+- On a serial link with noise between frames, a start byte in the noise
+  followed by an unknown message id swallowed up to 280 bytes, real frames
+  included (6.9 % of valid frames lost in the test). The scanner now
+  resumes at a frame that verifies inside such a candidate.
+- Line noise or a random datagram could take a vehicle's commands away
+  from it: routes were learned from frames with no CRC check, and noise
+  claiming the vehicle's system id kept its commands local. Routes are now
+  learned only from CRC-checked frames.
+- Anyone who could reach a bridge's peer-stream port could break a working
+  link by replaying a copied identity assertion (a 16 s HEARTBEAT gap and a
+  third of commands lost in the test). A live stream is no longer replaced,
+  and a listener sends its assertion only after the dialer's has verified.
+  A captured assertion can still be presented while the link is idle or
+  down; the real fix needs the SDK (docs/SDK-ASKS.md).
+- Reliable frames sent to a new peer before its clock was known, or just
+  after this bridge's own clock jumped, went out with no allowance for the
+  peer's clock, and a peer ahead by more than the command TTL dropped them.
+  Sends to a new peer now wait up to 3 s for its clock (both sides send a
+  clock beacon meanwhile), and a jump of the local clock moves every peer
+  estimate at once.
+- After an outage on a lossy link, a peer stream could stay open and carry
+  nothing for a minute or more. On Linux a stream whose data stays
+  unacknowledged for 15 s is dropped and redialled (`TCP_USER_TIMEOUT`),
+  and the dial backoff is capped at 5 s instead of 30 s.
+- On a link slower than the telemetry offered, commands, acknowledgements
+  and mission items waited behind seconds of old telemetry queued in the
+  kernel and on the link, until they expired (ArduPilot SITL at 20 % loss:
+  mission readback failed; at 16 kbit/s ArduPilot cancelled a mission
+  upload). Each stream's backlog is now counted: the bridge's own queue
+  and, on Linux, bytes sent but not yet acknowledged (`TCP_INFO`). While it
+  is above about one second of the byte budget (at least 4 KB), or data in
+  flight waits more than 300 ms in queues along the path, only reliable
+  frames leave, and the newest telemetry (up to 320 bytes) still goes about
+  once a second. Telemetry thins out instead of arriving late
+  (`backlogged` in `peer stats`). On macOS only the bridge's own queue is
+  counted.
+- A clock step between the bridge's flush and its SDK call could give a
+  reliable message an expiry far in the past at the peer, which dropped it
+  (clock jump test: one STATUSTEXT of 69 and one COMMAND_ACK of 34). The
+  expiry is now fixed from the same clock reading as the allowance for the
+  peer's clock.
+- The latest-value telemetry table had no bound; a sender cycling message
+  or component ids grew it without limit. It is now bounded.
+- The duplicate filter's cost grew with its window (200,000 frames at
+  50,000/s took 51 s of CPU); it is now constant time per frame.
+- Hostile ordering counters could overflow or make the receiver walk
+  billions of indices; they are refused.
+- Configuration values that parse but break the bridge
+  (`reliable_queue_frames = 0`, `dedup_window_ms = 0`, expiries past the
+  clock's range, NaN or negative rates, `baud = 0`, two endpoints on one
+  address, and others) are refused by `check` and at start.
+
+### Added
+
+- Workflow `chaos` on every push and pull request; `soak.yml` (25 minutes,
+  on demand and weekly); `release-check.yml` checks a published release's
+  artifacts and checksums; the release workflow runs the README quickstart
+  from the x86_64 tarball.
+- `tests/hostile_input.rs`: generated and mutated input for every parser
+  that reads bytes the bridge did not produce.
+- A warning when SDK calls hold the engine thread (`the SDK held the
+  engine thread`, summed every 10 s). The SDK writes its state to
+  `data_dir` durably on the thread that moves every message; on a CI
+  runner's disk single calls took up to about 1 s and HEARTBEAT paused for
+  3 to 6 s, with `data_dir` on tmpfs there were none. README (Limits,
+  Storage speed), docs/INTEGRATION.md (Storage for `data_dir`) and
+  docs/TROUBLESHOOTING.md say where to put it; docs/SDK-ASKS.md asks for
+  the writes to move off that thread.
+- README, Limits: a UDP endpoint flooded by other local senders loses
+  datagrams in the kernel, the vehicle's included.
+
+### Changed
+
+- `lib.rs` uses `deny(unsafe_code)` instead of `forbid`: one audited
+  `getsockopt` call reads `TCP_INFO` (Linux), which no safe crate offers.
+  Where the call is not available (QEMU user mode) the bridge counts only
+  its own queue, as on macOS.
+
 ## [0.1.1] - 2026-12-26
 
 Fixes found in review of 0.1.0 and in new restart tests. Upgrade every
