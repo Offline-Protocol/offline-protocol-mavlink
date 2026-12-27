@@ -569,6 +569,32 @@ mod tests {
         assert_eq!(p.rx.stats, ReorderStats::default());
     }
 
+    /// The clock beacon a bridge sends while it waits for a new peer's
+    /// clock is an empty latest batch. It delivers nothing, starts the
+    /// sender's session like any first batch, and changes nothing for the
+    /// batches after it, which is also what a 0.1.1 bridge does with it.
+    #[test]
+    fn an_empty_latest_batch_delivers_nothing_and_changes_nothing() {
+        let mut p = Pair::new();
+        let b = p.tx.stamp(Kind::Latest);
+        let out = p.rx.accept(Kind::Latest, b, Vec::new(), p.t0);
+        assert!(out.iter().all(|batch| batch.is_empty()), "{out:?}");
+        assert_eq!(p.rx.session(), Some(1000));
+        let mut got = Vec::new();
+        for (i, k) in [Kind::Reliable, Kind::Latest, Kind::Reliable]
+            .into_iter()
+            .enumerate()
+        {
+            let h = p.tx.stamp(k);
+            got.extend(tags(p.rx.accept(k, h, f(i as u8), p.t0)));
+        }
+        assert_eq!(got, vec![0, 1, 2]);
+        assert_eq!(p.rx.stats, ReorderStats::default());
+        let e = crate::wire::encode(Kind::Latest, b, &[]);
+        let (k, h, frames) = crate::wire::decode(&e).expect("decodes");
+        assert_eq!((k, h, frames.len()), (Kind::Latest, b, 0));
+    }
+
     #[test]
     fn early_reliable_waits_for_the_one_before() {
         let mut p = Pair::new();
