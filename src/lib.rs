@@ -3,7 +3,7 @@
 //!
 //! See README.md and docs/ARCHITECTURE.md.
 
-// One audited exception: mesh::streams::unacknowledged (Linux).
+// One audited exception: mesh::streams::sample reads TCP_INFO (Linux).
 #![deny(unsafe_code)]
 
 pub mod bridge;

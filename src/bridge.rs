@@ -12,7 +12,7 @@ use crate::config::{Config, NoLinkTelemetry};
 use crate::endpoint::{self, LocalEvent};
 use crate::frame::{parse_one, Frame, UnknownPolicy};
 use crate::mesh::engine::{self, Command, EngineSettings, Output, SendMode};
-use crate::mesh::streams::{Admission, LinkEvent, Streams};
+use crate::mesh::streams::{Admission, Backlog, LinkEvent, Streams};
 use crate::policy::{Class, LatestKey, Policy};
 use crate::reorder::{next_session, Reorder, Sequencer};
 use crate::router::{Dedup, Origin, Router, Source};
@@ -70,8 +70,8 @@ fn wall_ms() -> u64 {
 }
 
 struct State {
-    /// Bytes on their way to a peer and not yet acknowledged.
-    backlog: Box<dyn Fn(&str) -> usize + Send>,
+    /// What is on its way to a peer and not yet acknowledged.
+    backlog: Box<dyn Fn(&str) -> Backlog + Send>,
     /// Above this backlog, only reliable frames leave.
     backlog_hold: usize,
     policy: Policy,
@@ -290,7 +290,7 @@ impl State {
             let allowance = peer.clock.expiry_allowance_ms(now);
             // A stream that cannot keep up gets reliable frames only; see
             // crate::scheduler::backlog_hold_bytes.
-            let room = (self.backlog)(address) <= self.backlog_hold;
+            let room = (self.backlog)(address).room(self.backlog_hold);
             for batch in peer.queue.poll_paced(now, &self.policy, room) {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {

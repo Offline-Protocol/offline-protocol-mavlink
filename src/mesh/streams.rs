@@ -62,8 +62,8 @@ const RACE: Duration = Duration::from_secs(3);
 const LIVE: Duration = Duration::from_secs(10);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
-/// How often a stream's writer re-reads the kernel's unacknowledged byte
-/// count while it is not zero.
+/// How often a stream's writer re-reads the kernel's view of the stream
+/// while data is unacknowledged.
 const KERNEL_SAMPLE: Duration = Duration::from_millis(50);
 
 /// A stream's write queue, and how many bytes are in it and in the kernel.
@@ -76,6 +76,39 @@ struct Writer {
     /// unsent ones included, as last read by the writer task (Linux; 0
     /// elsewhere).
     kernel: Arc<AtomicUsize>,
+    /// How much the stream's smoothed round trip exceeds its minimum, in
+    /// ms: time data spends queued along the path (Linux; 0 elsewhere).
+    queue_delay_ms: Arc<AtomicU64>,
+}
+
+/// What is on its way to a peer and not yet acknowledged
+/// ([`Streams::backlog`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Backlog {
+    /// Bytes in the write queue.
+    pub queued: usize,
+    /// Bytes written to the socket and not acknowledged.
+    pub in_flight: usize,
+    /// Smoothed round trip minus the minimum round trip: how long data now
+    /// waits in queues along the path.
+    pub queue_delay: Duration,
+}
+
+/// Above this queueing delay, with data in flight, only reliable frames
+/// leave: telemetry would otherwise keep a command waiting behind it.
+pub const QUEUE_DELAY_HOLD: Duration = Duration::from_millis(300);
+
+impl Backlog {
+    /// Whether more telemetry may go: at most `hold_bytes` on its way, and
+    /// while anything is in flight, no more than [`QUEUE_DELAY_HOLD`] of
+    /// queueing on the path. A byte count alone cannot tell a slow link
+    /// (16 kbit/s: 4 KB is two seconds) from a long one (a satellite link
+    /// with 600 ms round trips needs more in flight); the queueing delay
+    /// can. With nothing in flight the delay is old news and is ignored.
+    pub fn room(&self, hold_bytes: usize) -> bool {
+        self.queued + self.in_flight <= hold_bytes
+            && !(self.in_flight > 0 && self.queue_delay > QUEUE_DELAY_HOLD)
+    }
 }
 
 impl Writer {
@@ -84,6 +117,7 @@ impl Writer {
             tx,
             queued: Arc::new(AtomicUsize::new(0)),
             kernel: Arc::new(AtomicUsize::new(0)),
+            queue_delay_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -243,11 +277,15 @@ impl Streams {
     /// queue holds sent packets for seconds without dropping any, so TCP
     /// keeps sending and the kernel's unsent data stays small (16 kbit/s in
     /// CI: batches 20 s late while the write queue was nearly empty).
-    pub fn backlog(&self, to: &str) -> usize {
+    pub fn backlog(&self, to: &str) -> Backlog {
         let t = self.inner.table.lock().expect("stream table");
-        t.by_address.get(to).map_or(0, |h| {
-            h.writer.queued.load(Ordering::Relaxed) + h.writer.kernel.load(Ordering::Relaxed)
-        })
+        t.by_address
+            .get(to)
+            .map_or_else(Backlog::default, |h| Backlog {
+                queued: h.writer.queued.load(Ordering::Relaxed),
+                in_flight: h.writer.kernel.load(Ordering::Relaxed),
+                queue_delay: Duration::from_millis(h.writer.queue_delay_ms.load(Ordering::Relaxed)),
+            })
     }
 
     /// Whether a stream holds `address` now.
@@ -396,6 +434,14 @@ impl Streams {
         let wtx = Writer::new(wtx);
         let queued = wtx.queued.clone();
         let kernel = wtx.kernel.clone();
+        let queue_delay_ms = wtx.queue_delay_ms.clone();
+        let (kernel_end, delay_end) = (wtx.kernel.clone(), wtx.queue_delay_ms.clone());
+        let observe = move |wr: &tokio::net::tcp::OwnedWriteHalf| {
+            let s = sample(wr.as_ref());
+            kernel.store(s.in_flight, Ordering::Relaxed);
+            queue_delay_ms.store(s.queue_delay.as_millis() as u64, Ordering::Relaxed);
+            s.in_flight
+        };
         let (close_tx, mut close_rx) = watch::channel(false);
         // The dialer sends its assertion at once. The listener sends its own
         // only after the dialer's has verified and been admitted, so whoever
@@ -415,14 +461,15 @@ impl Streams {
             if wr.write_all(&preamble).await.is_err() {
                 return;
             }
+            let mut in_flight = 0usize;
             loop {
-                // While data is unacknowledged, re-read the count now and
-                // then, so it falls as the peer acknowledges.
-                let body = if kernel.load(Ordering::Relaxed) > 0 {
+                // While data is unacknowledged, look again now and then, so
+                // the counts fall as the peer acknowledges.
+                let body = if in_flight > 0 {
                     tokio::select! {
                         b = wrx.recv() => b,
                         _ = tokio::time::sleep(KERNEL_SAMPLE) => {
-                            kernel.store(unacknowledged(wr.as_ref()), Ordering::Relaxed);
+                            in_flight = observe(&wr);
                             continue;
                         }
                     }
@@ -435,13 +482,14 @@ impl Streams {
                     Ok(f) => wr.write_all(&f).await.is_ok(),
                     Err(_) => true,
                 };
-                kernel.store(unacknowledged(wr.as_ref()), Ordering::Relaxed);
+                in_flight = observe(&wr);
                 queued.fetch_sub(n, Ordering::Relaxed);
                 if !written {
                     break;
                 }
             }
-            kernel.store(0, Ordering::Relaxed);
+            kernel_end.store(0, Ordering::Relaxed);
+            delay_end.store(0, Ordering::Relaxed);
             let _ = wr.shutdown().await;
         });
 
@@ -612,30 +660,59 @@ fn tune(socket: &TcpStream) {
     let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
 }
 
-/// Bytes written to `socket` and not yet acknowledged by the peer, unsent
-/// ones included (`SIOCOUTQ`, which Linux also names `TIOCOUTQ`). Neither
-/// the standard library, tokio, socket2 nor nix offers it; this is the
-/// crate's only `unsafe`. 0 if the call fails.
+/// The kernel's view of a peer stream.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sample {
+    /// Bytes written and not acknowledged, unsent ones included
+    /// (unacknowledged segments times the segment size, plus unsent bytes).
+    in_flight: usize,
+    /// Smoothed round trip minus the minimum seen (0 if unknown).
+    queue_delay: Duration,
+}
+
+/// Reads `TCP_INFO` for `socket`. Neither the standard library, tokio,
+/// socket2 nor nix offers it; this is the crate's only `unsafe`. All zero if
+/// the call fails; fields a kernel does not fill stay zero.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn unacknowledged(socket: &TcpStream) -> usize {
+fn sample(socket: &TcpStream) -> Sample {
     use std::os::fd::AsRawFd;
-    let mut bytes: libc::c_int = 0;
-    // SAFETY: `socket` is borrowed for the whole call, so its descriptor
-    // is open and is a TCP socket; SIOCOUTQ writes one c_int through the
-    // pointer, which points to a live c_int on this stack frame.
-    let rc = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) };
-    if rc == 0 {
-        usize::try_from(bytes).unwrap_or(0)
+    // SAFETY: `tcp_info` is plain integers, so all-zero is a valid value.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: `socket` is borrowed for the whole call, so its descriptor is
+    // open and is a TCP socket. The kernel writes at most `len` bytes into
+    // `info`, which is a live, writable `tcp_info` of that size on this
+    // stack frame, and stores the length it wrote in `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Sample::default();
+    }
+    let in_flight = (info.tcpi_unacked as usize) * (info.tcpi_snd_mss as usize)
+        + info.tcpi_notsent_bytes as usize;
+    let queue_delay = if info.tcpi_min_rtt > 0 && info.tcpi_rtt > info.tcpi_min_rtt {
+        Duration::from_micros(u64::from(info.tcpi_rtt - info.tcpi_min_rtt))
     } else {
-        0
+        Duration::ZERO
+    };
+    Sample {
+        in_flight,
+        queue_delay,
     }
 }
 
 /// Not available: only the write queue counts (see [`Streams::backlog`]).
 #[cfg(not(target_os = "linux"))]
-fn unacknowledged(_socket: &TcpStream) -> usize {
-    0
+fn sample(_socket: &TcpStream) -> Sample {
+    Sample::default()
 }
 
 #[cfg(test)]
@@ -683,18 +760,18 @@ mod tests {
             s.claim(1, "off1a", false, writer, c, Instant::now()),
             Claim::Announce
         );
-        assert_eq!(s.backlog("off1a"), 0);
+        assert_eq!(s.backlog("off1a").queued, 0);
         assert!(s.send("off1a", vec![0; 300]));
         assert!(s.send("off1a", vec![0; 200]));
-        assert_eq!(s.backlog("off1a"), 500);
+        assert_eq!(s.backlog("off1a").queued, 500);
         // A full queue refuses the body and does not count it.
         assert!(!s.send("off1a", vec![0; 100]));
-        assert_eq!(s.backlog("off1a"), 500);
+        assert_eq!(s.backlog("off1a").queued, 500);
         // The writer task takes one off and writes it.
         let body = rx.try_recv().expect("queued body");
         queued.fetch_sub(body.len(), Ordering::Relaxed);
-        assert_eq!(s.backlog("off1a"), 200);
-        assert_eq!(s.backlog("off1c"), 0);
+        assert_eq!(s.backlog("off1a").queued, 200);
+        assert_eq!(s.backlog("off1c"), Backlog::default());
     }
 
     /// Data the peer has not acknowledged is seen, whether in flight or
@@ -707,7 +784,7 @@ mod tests {
         let dial = tokio::spawn(async move { TcpStream::connect(at).await.expect("connect") });
         let (_peer, _) = listener.accept().await.expect("accept");
         let c = dial.await.expect("dial");
-        assert_eq!(unacknowledged(&c), 0);
+        assert_eq!(sample(&c).in_flight, 0);
         // The peer never reads: fill its receive window and our send buffer.
         let chunk = vec![0u8; 64 * 1024];
         let mut sent = 0usize;
@@ -718,8 +795,30 @@ mod tests {
                 Err(e) => panic!("write: {e}"),
             }
         }
-        let held = unacknowledged(&c);
-        assert!(held > 0 && held <= sent, "held {held} of {sent} sent");
+        let held = sample(&c).in_flight;
+        // Counted in whole segments, so up to one segment over.
+        assert!(
+            held > 0 && held <= sent + 65_536,
+            "held {held} of {sent} sent"
+        );
+    }
+
+    #[test]
+    fn telemetry_waits_for_bytes_or_for_queueing_on_the_path() {
+        let ms = Duration::from_millis;
+        let b = |queued, in_flight, delay| Backlog {
+            queued,
+            in_flight,
+            queue_delay: ms(delay),
+        };
+        assert!(b(0, 0, 0).room(4096));
+        assert!(b(1000, 3000, 0).room(4096));
+        assert!(!b(1000, 3500, 0).room(4096), "over the byte hold");
+        // A slow link: few bytes, but they wait in a queue along the path.
+        assert!(b(0, 1200, 250).room(4096));
+        assert!(!b(0, 1200, 400).room(4096), "queued on the path");
+        // Nothing in flight: an old round-trip estimate does not hold.
+        assert!(b(200, 0, 2000).room(4096));
     }
 
     #[test]

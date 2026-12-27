@@ -170,7 +170,9 @@ could measure.
 - **Telemetry thins out on a slow or lossy link, `backlogged` rising.**
   The link carries less than the budget. While more than about one second
   of the budget (at least 4 KB) is on its way to a peer and not yet
-  acknowledged, the bridge sends only commands, acknowledgements,
+  acknowledged, or (Linux) data in flight waits more than 300 ms in queues
+  along the path (the stream's round trip above its minimum), the bridge
+  sends only commands, acknowledgements,
   the mission, parameters and STATUSTEXT, and keeps the newest telemetry
   values until there is room, so commands do not wait behind old
   telemetry. About once a second the newest values (up to 320 bytes) go
