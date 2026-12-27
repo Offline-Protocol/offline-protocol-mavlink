@@ -20,7 +20,7 @@ use op_mavlink::frame::{
 };
 use op_mavlink::policy::{LatestKey, Policy};
 use op_mavlink::reorder::{Reorder, MAX_HELD};
-use op_mavlink::router::{Dedup, Origin};
+use op_mavlink::router::{Dedup, Origin, Router, Source};
 use op_mavlink::scheduler::{Limits, PeerQueue};
 use op_mavlink::wire::{self, Header, Kind};
 
@@ -951,4 +951,46 @@ fn broken_edge_case_configs_are_refused() {
         "",
     );
     assert!(Config::parse(&both).is_ok());
+}
+
+/// Line noise on a serial link, or random datagrams, parse as frames with
+/// message ids outside the dialect (no CRC can be checked for those) and
+/// random system ids. None of them may move a route: if one claiming system
+/// 1 taught the ground bridge that the vehicle lives on a local endpoint,
+/// every command for the vehicle would stay on the ground side.
+#[test]
+fn line_noise_does_not_move_routes() {
+    let mut rng = Rng::new(0x6e6f_6973_6521);
+    let now = Instant::now();
+    let mut r = Router::new(Duration::from_secs(60), true);
+    let vehicle = Source::Peer("off1air".to_string());
+    // The vehicle (1) and the ground station (255) are known.
+    r.learn(1, 1, &vehicle, now);
+    r.learn(255, 190, &Source::Endpoint(0), now);
+    let mut s = Scanner::new(UnknownPolicy::Forward);
+    let mut claimed = [0usize; 256];
+    for _ in 0..cases(2000) {
+        let mut d = vec![0u8; 1 + rng.below(4096)];
+        for b in d.iter_mut() {
+            *b = rng.byte();
+        }
+        for f in s.push_datagram(&d) {
+            claimed[f.sysid as usize] += 1;
+            r.learn_frame(&f, &Source::Endpoint(1), now);
+        }
+    }
+    assert!(
+        claimed[1] > 0 && claimed[255] > 0,
+        "the noise should claim systems 1 and 255 at least once ({} and {})",
+        claimed[1],
+        claimed[255]
+    );
+    // A command from the ground station to the vehicle still crosses the mesh.
+    let t = r.route(&Source::Endpoint(0), (1, 1), &[0, 1], now);
+    assert!(t.to_mesh, "command for the vehicle kept local: {t:?}");
+    assert_eq!(t.peers, Some(vec!["off1air".to_string()]));
+    assert!(t.endpoints.is_empty(), "command offered locally: {t:?}");
+    // An acknowledgement from the vehicle reaches the ground station only.
+    let t = r.route(&vehicle, (255, 190), &[0, 1], now);
+    assert_eq!(t.endpoints, vec![0]);
 }
