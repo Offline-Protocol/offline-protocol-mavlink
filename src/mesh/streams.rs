@@ -672,8 +672,8 @@ struct Sample {
 
 /// Reads `TCP_INFO` for `socket`. Neither the standard library, tokio,
 /// socket2 nor nix offers it; this is the crate's only `unsafe`. `None` if
-/// the call fails (QEMU's user-mode emulation does not pass it on); fields
-/// a kernel does not fill stay zero.
+/// the call fails or the answer is not real (QEMU's user-mode emulation
+/// returns all zeros); other fields a kernel does not fill stay zero.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn try_sample(socket: &TcpStream) -> Option<Sample> {
@@ -694,7 +694,9 @@ fn try_sample(socket: &TcpStream) -> Option<Sample> {
             &mut len,
         )
     };
-    if rc != 0 {
+    // An established TCP connection always has a segment size; QEMU's
+    // user-mode emulation returns success with every field zero.
+    if rc != 0 || info.tcpi_snd_mss == 0 {
         return None;
     }
     let in_flight = (info.tcpi_unacked as usize) * (info.tcpi_snd_mss as usize)
