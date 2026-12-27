@@ -509,9 +509,10 @@ Also in `chaos`:
   20 % loss and 300 ms delay, then a 30 s outage (mission upload 24.0 s,
   read back 18.3 s, every command after the outage acknowledged), and
   16 kbit/s with 100 ms delay (upload 15.6 s, read back 15.1 s). On these
-  links ArduCopter can disarm itself before a slow takeoff command
-  arrives; the check then arms again, at most three times, and reports
-  how often it did.
+  links ArduCopter can cancel a mission upload when one TCP retransmission
+  backoff outlasts its timeout, or disarm itself before a slow takeoff
+  command arrives; the check then uploads or arms again, as an operator
+  would, at most three times each, and reports how often it did.
 
 Workflow `soak` (`.github/workflows/soak.yml`, on demand and weekly) runs
 two bridges for 25 minutes over a link with 20 ms delay and 1 % loss,
