@@ -62,6 +62,14 @@ struct Peer {
     beacon_at: Option<Instant>,
 }
 
+/// Expiry for a message handed to the SDK at `sent_ms` (this bridge's
+/// wall clock), with `allowance_ms` for the peer's clock being ahead. One
+/// clock reading per flush is used for the jump check, the batch's
+/// `sent_ms` and this, so a clock step cannot fall between them.
+fn expiry_ms(sent_ms: u64, ttl_ms: u64, allowance_ms: u64) -> i64 {
+    i64::try_from(sent_ms.saturating_add(ttl_ms).saturating_add(allowance_ms)).unwrap_or(i64::MAX)
+}
+
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -277,7 +285,7 @@ impl State {
                     peer: address.clone(),
                     content: wire::encode(wire::Kind::Latest, header, &[]),
                     mode: SendMode::Telemetry {
-                        fallback_ttl_ms: None,
+                        fallback_expires_at_ms: None,
                     },
                 });
             }
@@ -288,6 +296,7 @@ impl State {
             // The SDK's expiry is judged by the receiver's clock: allow for
             // how far ahead it is (see crate::clock).
             let allowance = peer.clock.expiry_allowance_ms(now);
+            let expires = |ttl_ms: u64| expiry_ms(sent_ms, ttl_ms, allowance);
             // A stream that cannot keep up gets reliable frames only; see
             // crate::scheduler::backlog_hold_bytes.
             let room = (self.backlog)(address).room(self.backlog_hold);
@@ -295,14 +304,14 @@ impl State {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {
                         critical: batch.critical,
-                        ttl_ms: self.command_ttl_ms + allowance,
+                        expires_at_ms: expires(self.command_ttl_ms),
                     },
                     wire::Kind::Latest => {
                         if !peer.linked && fallback.is_none() {
                             continue;
                         }
                         SendMode::Telemetry {
-                            fallback_ttl_ms: fallback.map(|t| t + allowance),
+                            fallback_expires_at_ms: fallback.map(expires),
                         }
                     }
                 };
@@ -583,5 +592,22 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_expiry_is_fixed_from_the_flush_clock_reading() {
+        // The engine thread used to add the TTL to its own reading. With
+        // the clock stepped 30 s back in between, a message got
+        // (W - 30 s) + TTL + allowance-for-W: 15 s in the past at the peer.
+        // The expiry now comes from the reading the allowance was made for.
+        let w = 1_798_409_000_000u64;
+        assert_eq!(expiry_ms(w, 15_000, 0), 1_798_409_015_000);
+        assert_eq!(expiry_ms(w, 15_000, 30_000), 1_798_409_045_000);
+        assert_eq!(expiry_ms(u64::MAX, 1, 1), i64::MAX);
     }
 }

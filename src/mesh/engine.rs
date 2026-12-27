@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use offline_protocol::{
@@ -67,15 +67,19 @@ pub enum SendMode {
     Reliable {
         /// Use the SDK's critical priority.
         critical: bool,
-        /// Expiry from now.
-        ttl_ms: u64,
+        /// Expiry, ms since the Unix epoch. Fixed by the bridge from the
+        /// same clock reading as the allowance for the peer's clock (see
+        /// `crate::clock`): stamped here instead, a clock step between the
+        /// two put a post-step time under a pre-step allowance, and the
+        /// peer dropped the message as long expired.
+        expires_at_ms: i64,
     },
     /// Latest-value telemetry: once over the direct link, never retried.
-    /// With `fallback_ttl_ms`, a peer with no direct link gets it reliably
-    /// with that expiry instead.
+    /// With `fallback_expires_at_ms`, a peer with no direct link gets it
+    /// reliably with that expiry instead.
     Telemetry {
-        /// Expiry of the reliable fallback, if any.
-        fallback_ttl_ms: Option<u64>,
+        /// Expiry of the reliable fallback, if any (ms since the epoch).
+        fallback_expires_at_ms: Option<i64>,
     },
 }
 
@@ -288,13 +292,6 @@ impl SlowCalls {
     }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 impl Engine {
     fn start(s: &EngineSettings) -> Result<Self> {
         let (mut protocol, pair, address) = build(s)?;
@@ -434,7 +431,7 @@ impl Engine {
         mode: SendMode,
         out: &UnboundedSender<Output>,
     ) {
-        let reliable = |protocol: &mut OfflineProtocol, critical: bool, ttl_ms: u64| {
+        let reliable = |protocol: &mut OfflineProtocol, critical: bool, expires_at_ms: i64| {
             protocol.send_message_with(
                 peer.as_str(),
                 content.as_str(),
@@ -444,16 +441,19 @@ impl Engine {
                     } else {
                         MessagePriority::High
                     }),
-                    expires_at_ms: Some(now_ms() + ttl_ms as i64),
+                    expires_at_ms: Some(expires_at_ms),
                     ..Default::default()
                 },
             )
         };
         let result = match mode {
-            SendMode::Reliable { critical, ttl_ms } => {
-                reliable(&mut self.protocol, critical, ttl_ms)
-            }
-            SendMode::Telemetry { fallback_ttl_ms } => {
+            SendMode::Reliable {
+                critical,
+                expires_at_ms,
+            } => reliable(&mut self.protocol, critical, expires_at_ms),
+            SendMode::Telemetry {
+                fallback_expires_at_ms,
+            } => {
                 let first = self.protocol.send_message_with(
                     peer.as_str(),
                     content.as_str(),
@@ -463,8 +463,8 @@ impl Engine {
                         ..Default::default()
                     },
                 );
-                match (first, fallback_ttl_ms) {
-                    (Err(SdkError::Transport(TransportError::PeerNotReachable(_))), Some(ttl)) => {
+                match (first, fallback_expires_at_ms) {
+                    (Err(SdkError::Transport(TransportError::PeerNotReachable(_))), Some(at)) => {
                         // No direct link: let the SDK carry it over the mesh,
                         // briefly. Low priority keeps it behind commands.
                         self.protocol.send_message_with(
@@ -472,7 +472,7 @@ impl Engine {
                             content.as_str(),
                             SendMessageOptions {
                                 priority: Some(MessagePriority::Low),
-                                expires_at_ms: Some(now_ms() + ttl as i64),
+                                expires_at_ms: Some(at),
                                 ..Default::default()
                             },
                         )
