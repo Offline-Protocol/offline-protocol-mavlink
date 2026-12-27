@@ -194,3 +194,24 @@ why.
 line with the reason), and if the first message after a session is
 established is expected to be lost, a fix or a documented warm-up step.
 
+## 14. Durable store writes off the thread that moves messages
+
+**Need.** Commands and telemetry that keep moving while the disk is slow.
+
+**Today.** The file stores (`FileStorePair`) flush every write (file and
+directory) before returning, which is the right durability rule, and the
+engine calls them inside `send_message_with`, `on_data_received_from`,
+`receive_message` and `process`. The bridge has to make those calls on one
+thread, so a slow flush stops all traffic in both directions. In CI, with
+the bridges' `data_dir` on the runner's disk, single calls took up to
+961 ms and up to 4.1 s per 10 s in total, and a 1 Hz HEARTBEAT on a clean
+link had gaps of 3 to 6 s. The same runs with `data_dir` on tmpfs had no
+slow calls and no gap over 1.05 s. A Raspberry Pi's SD card is slower than
+a CI disk. Item 13 may be the same thing.
+
+**Ask.** Durable writes that do not hold the message path: group commit
+(several records per flush), or a writer thread with the same guarantee
+(acknowledge a send only once its record is durable, but keep moving
+other traffic meanwhile). Failing that, a documented storage requirement
+and an event that reports slow store writes.
+

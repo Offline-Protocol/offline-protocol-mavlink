@@ -27,6 +27,17 @@ Open the port on the firewall of the listening side:
 sudo ufw allow 14600/tcp       # or the equivalent nftables/iptables rule
 ```
 
+### Storage for data_dir
+
+The SDK flushes its state to `data_dir` on every message it stores, on the
+same thread that moves all mesh traffic, so a slow disk delays commands and
+telemetry in both directions. Use fast local storage: an SSD or eMMC, or at
+least an industrial or high-endurance SD card. Avoid USB sticks and network
+file systems. If the bridge logs `the SDK held the engine thread`, the
+storage is too slow (see TROUBLESHOOTING). Do not put `data_dir` on tmpfs
+in production: it holds the identity, and a bridge that loses it gets a new
+address that every peer must allow again.
+
 ### Keeping clocks in sync
 
 The SDK judges message expiry by the receiver's clock. op-mavlink allows

@@ -172,18 +172,30 @@ could measure.
   of the budget (at least 4 KB) is on its way to a peer and not yet
   acknowledged, or (Linux) data in flight waits more than 300 ms in queues
   along the path (the stream's round trip above its minimum), the bridge
-  sends only commands, acknowledgements,
-  the mission, parameters and STATUSTEXT, and keeps the newest telemetry
-  values until there is room, so commands do not wait behind old
-  telemetry. About once a second the newest values (up to 320 bytes) go
-  anyway, so the picture stays current even if the backlog never clears. This is working as intended; lower `max_bytes_per_sec` toward
-  what the link carries if you want steadier telemetry.
+  sends only commands, acknowledgements, the mission, parameters and
+  STATUSTEXT, and keeps the newest telemetry values until there is room,
+  so commands do not wait behind old telemetry. About once a second the
+  newest values (up to 320 bytes) go anyway, so the picture stays current
+  even if the backlog never clears. This is working as intended; lower
+  `max_bytes_per_sec` toward what the link carries if you want steadier
+  telemetry.
 - **Latency grows over minutes.** On Linux the bridge counts data the peer
   has not acknowledged yet, in flight on the link included, and holds
   telemetry back when there is too much, so this should not happen from
   telemetry. On macOS only the bridge's own queue is counted, and a link
-  with a deep queue can still delay commands. If it does happen on Linux, a reliable backlog is the cause (see the first
-  item), or the SDK is relaying other traffic through this stream.
+  with a deep queue can still delay commands. If it does happen on Linux,
+  a reliable backlog is the cause (see the first item), or the SDK is
+  relaying other traffic through this stream.
+- **HEARTBEAT drops for seconds on a good link, both directions at once,
+  with `the SDK held the engine thread` in the log.** The SDK writes its
+  state to `data_dir` durably (each write is flushed to the disk) and does
+  so on the thread that also moves every message, so while a flush waits,
+  nothing crosses the mesh. The warning sums those waits every 10 s. Put
+  `data_dir` on fast local storage (an SSD or eMMC; an industrial or
+  high-endurance SD card at least), not a slow SD card, USB stick or
+  network file system. In CI, on the runner's disk, single calls took up to
+  1 s and HEARTBEAT gaps reached 3 to 6 s; with `data_dir` on tmpfs there
+  were none.
 - **`endpoint_overflow` rising.** A local endpoint cannot keep up, usually a
   serial link at a low baud rate receiving more than it can carry. Raise the
   baud rate or lower rates on the other side.
