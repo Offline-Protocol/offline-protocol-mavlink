@@ -33,10 +33,15 @@ const MAX_INBOUND: usize = 12;
 /// Streams from one remote IP held at once.
 const MAX_PER_IP: usize = 4;
 /// How long sent data may stay unacknowledged before the kernel drops the
-/// connection (Linux `TCP_USER_TIMEOUT`).
-pub const USER_TIMEOUT: Duration = Duration::from_secs(1000);
-/// Longest wait between dials to a configured peer.
-pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// connection (Linux `TCP_USER_TIMEOUT`). After an outage TCP's
+/// retransmission timer may have backed off to a minute or more, and an open
+/// stream carries nothing until it fires; a fresh connection starts over.
+/// Long enough that a lossy but working link (20% loss, 300 ms delay) is not
+/// dropped for an ordinary run of lost retransmissions.
+pub const USER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait between dials to a configured peer, so a link that comes
+/// back is used within seconds. A dial to an absent peer is one SYN.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Outbound bodies buffered per stream.
 const WRITE_QUEUE: usize = 1024;
 
@@ -455,6 +460,8 @@ fn tune(socket: &TcpStream) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keepalive = keepalive.with_retries(3);
     let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
 }
 
 #[cfg(test)]
