@@ -2,8 +2,11 @@
 # End-to-end run: two op-mavlink bridges in separate network namespaces,
 # joined only by the Offline Protocol peer stream.
 #
-#   run.sh sitl  <op-mavlink> <arducopter> <copter.parm> [clean|constrained]
-#   run.sh fake  <op-mavlink> [clean|constrained]
+#   run.sh sitl  <op-mavlink> <arducopter> <copter.parm> [clean|constrained|lossy]
+#   run.sh fake  <op-mavlink> [clean|constrained|lossy]
+#
+# With OUTAGE=1, a SITL run that passed then drops the link for 30 s and
+# checks ArduPilot's HEARTBEAT and command acknowledgements come back.
 #
 # For `fake`, VARIANT selects the endpoints:
 #   udp         vehicle on a UDP server endpoint, ground station on a UDP server
@@ -46,7 +49,7 @@ trap cleanup EXIT
 "$HERE/netns.sh" up "$PROFILE"
 
 BUDGET=16000
-if [ "$PROFILE" = "constrained" ]; then BUDGET=4000; fi
+if [ "$PROFILE" = "constrained" ] || [ "$PROFILE" = "lossy" ]; then BUDGET=4000; fi
 
 write_config() { # name data endpoint-block mesh-block
   cat > "$WORK/$1.toml" <<CFG
@@ -165,6 +168,24 @@ if [ "$MODE" = "sitl" ]; then
   fi
   in_ns ground "$PY" "$HERE/sitl_check.py" --gcs "$GCS_URL" \
       --report "$WORK/report-$PROFILE.json" || rc=$?
+  if [ "${OUTAGE:-0}" = 1 ] && [ $rc -eq 0 ]; then
+    # Heartbeat continuity through a 30 s outage: a second ground station
+    # records ArduPilot's HEARTBEAT and sends a COMMAND_LONG every 3 s
+    # (ArduPilot acknowledges the unknown command id as unsupported).
+    EV="$WORK/outage-events.jsonl"; : > "$EV"; : > "$WORK/outage-phases.txt"
+    in_ns ground "$PY" "$HERE/chaos_tool.py" gcs --url "$GCS_URL" --sysid 253 --targets 1 \
+        --events "$EV" --cmd-interval 3 > "$WORK/outage-gcs.log" 2>&1 &
+    sleep 30
+    t0="$(date +%s.%N)"; "$HERE/netns.sh" outage; sleep 30; "$HERE/netns.sh" shape "$PROFILE"; t1="$(date +%s.%N)"
+    echo "outage30 $t0 $t1" > "$WORK/outage-phases.txt"
+    echo "link down for 30 s, then back to $PROFILE"
+    sleep 60
+    sudo pkill -TERM -f "chaos_tool.py gcs" || true
+    sleep 2
+    "$PY" "$HERE/chaos_tool.py" check --events "$EV" --vehicles 1 --phases "$WORK/outage-phases.txt" \
+        --recovery "${OUTAGE_RECOVERY_S:-30}" --max-hb-gap "${OUTAGE_MAX_GAP_S:-10}" --settle 20 \
+        --min-ack-ratio "${OUTAGE_ACK_RATIO:-0.9}" --report "$WORK/report-outage-$PROFILE.json" || rc=$?
+  fi
 else
   start air vehicle "$PY" "$HERE/fake_pair.py" --role vehicle --vehicle "$VEHICLE_URL" \
       --signing --stats "$WORK/vehicle-stats.json"

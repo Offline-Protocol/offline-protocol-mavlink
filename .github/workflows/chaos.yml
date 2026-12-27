@@ -1,0 +1,211 @@
+name: chaos
+
+# Impaired links, restarts, clock problems, floods, hostile input over the
+# network, four bridges at once, a short soak, and ArduPilot SITL on a lossy
+# link with an outage. Each runs in Linux network namespaces on the runner.
+# See tests/e2e/chaos.sh, multi.sh, soak.sh and run.sh.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SITL_URL: https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/arducopter
+  SITL_VERSION_URL: https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/git-version.txt
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: op-mavlink-chaos
+          path: target/release/op-mavlink
+          retention-days: 3
+
+  scenario:
+    name: chaos ${{ matrix.scenario }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - loss5
+          - loss20
+          - loss50
+          - delay300
+          - reorder
+          - duplicate
+          - outage30
+          - kill
+          - skew-ahead-50m
+          - skew-behind-50m
+          - skew-ahead-3h
+          - skew-behind-3d
+          - clockjump
+          - v1
+          - flood
+          - clients
+          - fuzz
+          - replay
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-chaos
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 faketime libfaketime >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: Run
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/chaos.sh bin/op-mavlink ${{ matrix.scenario }}
+      - name: Report
+        if: always()
+        run: cat "${{ runner.temp }}"/e2e/report-*.json 2>/dev/null || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-${{ matrix.scenario }}
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/*.jsonl
+            ${{ runner.temp }}/e2e/*.json
+            ${{ runner.temp }}/e2e/phases.txt
+          retention-days: 7
+
+  multi:
+    name: chaos four bridges (two vehicles, two ground stations)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-chaos
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 bridge-utils >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: Run
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/multi.sh bin/op-mavlink 90
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-multi
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/*.jsonl
+            ${{ runner.temp }}/e2e/*.json
+          retention-days: 7
+
+  soak-short:
+    name: chaos soak (3 minutes)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-chaos
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: Run
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+        run: tests/e2e/soak.sh bin/op-mavlink 3
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-soak-short
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/*.jsonl
+            ${{ runner.temp }}/e2e/*.json
+          retention-days: 7
+
+  sitl-lossy:
+    name: chaos ArduPilot SITL (20% loss, 300 ms delay, 30 s outage)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-mavlink-chaos
+          path: bin
+      - run: chmod +x bin/op-mavlink
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iptables iproute2 >/dev/null
+          python3 -m venv .venv && .venv/bin/pip install -q pymavlink
+      - name: ArduPilot SITL version
+        id: sitl
+        run: |
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 "$SITL_VERSION_URL" -o sitl-version.txt
+          head -1 sitl-version.txt
+          echo "commit=$(head -1 sitl-version.txt | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: sitl
+          key: arducopter-${{ steps.sitl.outputs.commit }}
+      - name: Fetch ArduPilot SITL
+        run: |
+          mkdir -p sitl
+          [ -x sitl/arducopter ] || curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 "$SITL_URL" -o sitl/arducopter
+          chmod +x sitl/arducopter
+          [ -f sitl/copter.parm ] || curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 \
+            "https://raw.githubusercontent.com/ArduPilot/ardupilot/${{ steps.sitl.outputs.commit }}/Tools/autotest/default_params/copter.parm" \
+            -o sitl/copter.parm
+      - name: Mission, mode and arm over a lossy link, then a 30 s outage
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          WORK: ${{ runner.temp }}/e2e
+          OUTAGE: "1"
+        run: tests/e2e/run.sh sitl bin/op-mavlink sitl/arducopter sitl/copter.parm lossy
+      - name: Timings
+        if: always()
+        run: cat "${{ runner.temp }}"/e2e/report-*.json || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-sitl-lossy
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/*.jsonl
+            ${{ runner.temp }}/e2e/report-*.json
+          retention-days: 7
