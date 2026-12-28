@@ -658,6 +658,16 @@ fn tune(socket: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&keepalive);
     #[cfg(target_os = "linux")]
     let _ = sock.set_tcp_user_timeout(Some(USER_TIMEOUT));
+    // A peer stream is thin (few segments in flight), so a lost segment is
+    // recovered by the retransmission timer, which doubles on each loss: at
+    // 20 % loss a few losses in a row held a direction for 15 s, until
+    // USER_TIMEOUT dropped the stream with commands in it. Linux keeps the
+    // timer linear for the first retransmissions of a thin stream. In CI,
+    // 20 % loss and 300 ms delay, 8 runs each: commands lost 64 of 840
+    // without, 4 of 840 with; longest HEARTBEAT gap 29.1 s without, 10.2 s
+    // with.
+    #[cfg(target_os = "linux")]
+    let _ = sock.set_thin_linear_timeouts(true);
 }
 
 /// The kernel's view of a peer stream.
@@ -781,6 +791,23 @@ mod tests {
         queued.fetch_sub(body.len(), Ordering::Relaxed);
         assert_eq!(s.backlog("off1a").queued, 200);
         assert_eq!(s.backlog("off1c"), Backlog::default());
+    }
+
+    /// Peer streams use linear retransmission timeouts while thin (Linux).
+    /// QEMU's user-mode emulation does not pass the option on, so this runs
+    /// on x86_64 only.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn peer_streams_retransmit_on_a_linear_timer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let dial = tokio::spawn(async move { TcpStream::connect(at).await.expect("connect") });
+        let (_peer, _) = listener.accept().await.expect("accept");
+        let c = dial.await.expect("dial");
+        let sock = socket2::SockRef::from(&c);
+        assert!(!sock.thin_linear_timeouts().expect("read option"));
+        tune(&c);
+        assert!(sock.thin_linear_timeouts().expect("read option"));
     }
 
     /// Data the peer has not acknowledged is seen, whether in flight or

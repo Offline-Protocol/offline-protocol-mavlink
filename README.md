@@ -286,6 +286,12 @@ Example files: [examples/drone.toml](examples/drone.toml),
 
 ## Limits
 
+- **Lossy links are slow for commands.** Peer streams are TCP, so a lost
+  packet holds everything behind it until it is sent again. In CI at 20 %
+  loss with 300 ms delay, a quarter of commands took more than 5 s to be
+  acknowledged and the longest took 17 s; at 50 % loss the link went down
+  and came back when the loss stopped. Ground stations retry, and the
+  bridge never delivers a command twice.
 - **Storage speed.** The SDK flushes its state to `data_dir` on the thread
   that moves every message, so slow storage stalls traffic both ways. Use
   an SSD, eMMC or a high-endurance SD card (see docs/INTEGRATION.md,
@@ -478,7 +484,9 @@ second) and a ground station that sends a numbered COMMAND_LONG every 2 s,
 MAVLink 2 signing on, `data_dir` on tmpfs, and applies one scenario:
 
 - **links**: 5 %, 20 % and 50 % loss; 300 ms delay with 100 ms jitter;
-  25 % of packets reordered; 25 % duplicated; a 30 s outage.
+  20 % loss with 300 ms delay for 3 minutes (at least 95 % of commands
+  acknowledged, no HEARTBEAT gap over 20 s); 25 % of packets reordered;
+  25 % duplicated; a 30 s outage.
 - **bridges**: SIGKILL and restart of each bridge in turn; the vehicle
   bridge's clock 50 minutes ahead, 50 minutes behind, 3 hours ahead, or
   3 days behind and set right after 60 s (as when GPS time arrives); the

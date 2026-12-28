@@ -3,6 +3,30 @@
 All notable changes to op-mavlink are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-28
+
+One fix for lossy links. Nothing on the wire changed; 0.1.3 and 0.1.2
+bridges speak the same batches and handshake.
+
+### Fixed
+
+- On a lossy link a peer stream could stop carrying one direction for up
+  to 15 s, until it was dropped with the commands still in it. A peer
+  stream is thin (few segments in flight), so TCP recovers a lost segment
+  with its retransmission timer, which doubles on each loss in a row.
+  Peer streams now use Linux's linear timeouts for thin streams
+  (`TCP_THIN_LINEAR_TIMEOUTS`). On a link with 20 % loss and 300 ms delay,
+  8 CI runs each: 64 of 840 commands lost before, 4 after; longest
+  HEARTBEAT gap 29.1 s before, 10.2 s after. Commands over such a link are
+  still slow (a quarter took over 5 s to be acknowledged).
+
+### Added
+
+- Chaos scenario `lossy300`: 20 % loss with 300 ms delay and 50 ms jitter
+  for 3 minutes, the link of the ArduPilot SITL job.
+- The ArduPilot SITL check uploads the mission again when the vehicle
+  cancels the transfer, after letting the cancelled one drain.
+
 ## [0.1.2] - 2026-12-27
 
 Fixes found by new hostile-input tests and a new chaos suite (impaired
