@@ -10,6 +10,7 @@
 # Link scenarios (tc netem on both ends of the veth pair):
 #   loss5 loss20 loss50   packet loss in both directions
 #   delay300              300 ms delay, 100 ms jitter (normal distribution)
+#   lossy300              300 ms delay, 50 ms jitter and 20% loss for 3 min
 #   reorder               25% of packets sent 50 ms early
 #   duplicate             25% of packets duplicated
 #   outage30              30 s with every packet dropped, then the link back
@@ -225,6 +226,12 @@ CHECK=()
 case "$SCENARIO" in
   loss5)    netem loss 5%;  sleep 90; netem_clear; CHECK=(--max-hb-gap 5 --max-ack-median-ms 1500) ;;
   loss20)   netem loss 20%; sleep 90; netem_clear; CHECK=(--max-hb-gap 15 --max-ack-median-ms 4000) ;;
+  lossy300) netem delay 300ms 50ms loss 20%; sleep 180; netem_clear
+            # The ArduPilot SITL link, for 3 minutes. TCP over it is slow
+            # (a quarter of commands take over 5 s), but streams must not
+            # stall until they are dropped: before thin linear timeouts up
+            # to 29 % of commands were lost in a run.
+            CHECK=(--max-hb-gap 20 --max-ack-median-ms 8000 --min-ack-ratio 0.95) ;;
   loss50)   netem loss 50%; T0=$(now); sleep 90; netem_clear; T1=$(now)
             # Over TCP at 50% loss in both directions nothing is promised
             # except no harm: no duplicates, no rejected signatures, bounded

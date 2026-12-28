@@ -57,6 +57,7 @@ jobs:
           - loss20
           - loss50
           - delay300
+          - lossy300
           - reorder
           - duplicate
           - outage30
