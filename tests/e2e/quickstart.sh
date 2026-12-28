@@ -18,7 +18,9 @@ trap 'for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done' EXIT
 "$PY" - "$HERE/../../README.md" "$HERE/quickstart.sh" <<'PYCHK'
 import re, sys
 readme, script = open(sys.argv[1]).read(), open(sys.argv[2]).read()
-qs = readme.split("## Quickstart", 1)[1].split("\n## ", 1)[0]
+section = re.search(r"^## Quick Start\s*$(.*?)(?=^## |\Z)", readme, re.M | re.S)
+assert section, "missing README Quick Start section"
+qs = section.group(1)
 blocks = re.findall(r"```toml\n(.*?)```", qs, re.S)
 assert len(blocks) >= 4, "expected 4 TOML blocks in the README quickstart, found %d" % len(blocks)
 for b in blocks:

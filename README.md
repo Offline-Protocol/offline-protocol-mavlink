@@ -9,73 +9,46 @@
 
 > Connect a flight controller and a ground station across separate networks while keeping their existing MAVLink interfaces.
 
-[![CI on main](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml?query=branch%3Amain)
-[![release v0.1.4](https://img.shields.io/badge/release-v0.1.4-0969da.svg)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4)
-[![SDK 0.36.0](https://img.shields.io/badge/SDK-0.36.0-036672.svg)](https://github.com/Offline-Protocol/offline-protocol-sdk/releases/tag/v0.36.0)
-[![license AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](#license)
-[![platforms Linux | macOS](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey.svg)](#install-options)
+[![CI](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml?query=branch%3Amain)
+[![release v0.1.4](https://img.shields.io/badge/release-v0.1.4-orange.svg?logo=github)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4)
+[![Rust SDK v0.36.0](https://img.shields.io/badge/Rust%20SDK-v0.36.0-orange.svg?logo=rust)](https://crates.io/crates/offline-protocol/0.36.0)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--only%20or%20Commercial-blue.svg)](#license)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey.svg)](#install)
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/9TQGrxaPJk)
 
-[**Quickstart**](#quickstart-about-10-minutes) · [Install](#install-options) · [Configuration](#configuration-summary) · [Examples](examples) · [Security](#security-model) · [Limits](#limits) · [Tests](#what-is-tested) · [Documentation](#documentation)
+**Dual-licensed.** Use the bridge under [AGPL-3.0-only](LICENSE) or [request a commercial license](mailto:legal@offlineprotocol.com) from Offline Protocol. See [License](#license) for details.
 
 ## Features
 
-Run `op-mavlink` on a companion computer and on the ground station.
-The bridges use the [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk)
-for encrypted delivery. QGroundControl, Mission Planner and MAVProxy
-continue to speak MAVLink locally.
+- **MAVLink 1 and 2** — Forward the original frame bytes, including MAVLink 2 signatures and extension fields.
+- **Local Connections** — Connect a flight controller over serial, UDP or TCP and use QGroundControl, Mission Planner or MAVProxy on the ground ([setup guide](docs/INTEGRATION.md)).
+- **Message Routing** — Route traffic by system and component ID so multiple vehicles can share a ground station.
+- **Traffic Priority** — Send commands, acknowledgments, mission transfers and parameter exchanges ahead of telemetry.
+- **Telemetry Rates** — Keep the newest sample for each message and vehicle. Set individual rates for HEARTBEAT, ATTITUDE and other messages ([configuration](docs/CONFIGURATION.md)).
+- **Bandwidth Limits** — Set a byte budget for each peer and batch frames to reduce overhead ([sizing guide](docs/CONFIGURATION.md#sizing-the-budget)).
+- **Delivery and Expiry** — Retry traffic that needs an acknowledgment within a time limit, suppress duplicate batches and wait briefly for missing batches ([ordering](docs/ARCHITECTURE.md)).
+- **End-to-End Encryption** — The [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk) encrypts batches with MLS between the two bridges.
+- **Relay Support** — Let an intermediate bridge forward encrypted traffic without granting it access to the MAVLink data ([example](examples/relay.toml)).
+- **Simulation** — Try a local pymavlink vehicle or connect ArduPilot SITL before using hardware ([quick start](#quick-start)).
 
-- **Keep frames intact.** Forward MAVLink 1 and 2 over serial, UDP or TCP while preserving MAVLink 2 signatures.
-- **Prioritize traffic.** Give commands, acknowledgments, missions and parameters priority over rate-limited telemetry.
-- **Route by vehicle and component.** Connect multiple local endpoints and choose which peers can exchange traffic.
+> **Link limits** — Commands can arrive late, and a missing acknowledgment leaves the outcome uncertain. Use a separate low-latency link for manual stick control and video. See [Limits](#limits).
 
-> **Link limits.** Delivery time varies with link conditions. Manual stick control and video require a separate low-latency link. See [Limits](#limits).
+## Install
 
-## How it works
+| Platform | Package | Install |
+|---|---|---|
+| Linux x86_64, arm64 or armv7 | [Release archive](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4) | Unpack the tarball and add its directory to `PATH` as in the [quick start](#quick-start). |
+| Debian or Ubuntu on amd64, arm64 or armhf | [Debian package](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4) | For arm64, run `sudo apt install ./op-mavlink_0.1.4-1_arm64.deb` after downloading it. |
+| macOS or Linux | [Rust source](#building-the-bridge) | Use Rust 1.89 or newer and run `cargo build --release --locked`. |
 
-```mermaid
-flowchart LR
-  FC[Flight controller<br/>UART or SITL] -- MAVLink --> BA
-  subgraph Drone companion computer
-    BA[op-mavlink<br/>bridge A]
-  end
-  BA <-- "Offline Protocol peer stream<br/>MLS encrypted, TCP over any IP link" --> BB
-  subgraph Ground station
-    BB[op-mavlink<br/>bridge B]
-  end
-  BB -- MAVLink UDP 14550 --> QGC[QGroundControl /<br/>Mission Planner]
-  BB -- MAVLink UDP/TCP --> MP[MAVProxy /<br/>pymavlink scripts]
-```
+The private release archives include the binary, systemd unit, examples, documentation and quick start scripts.
+The Debian package installs `/usr/bin/op-mavlink`, creates the `op-mavlink` user in `dialout` and writes
+`/etc/op-mavlink/op-mavlink.toml` and `/etc/op-mavlink/store-key.env` (mode 0600 for the key).
+The `op-mavlink.service` unit stays inactive until you start it. Downloads require repository access.
 
-1. Each bridge reads MAVLink frames from its local endpoints (serial, UDP
-   or TCP) and forwards them as the exact bytes it received. MAVLink 1 and
-   MAVLink 2 both pass through, and MAVLink 2 signatures are never stripped
-   or changed.
-2. Frames are sorted into three classes. Commands, acknowledgements, and
-   the mission, parameter, fence and rally protocols are **reliable**: they
-   go ahead of telemetry and use SDK acknowledgments and retries. The
-   receiving bridge suppresses duplicate batches and waits up to
-   `reorder_hold_ms` (2 s by default) for a missing batch. A batch that
-   arrives after that wait can be delivered out of order. Telemetry is **latest value
-   only**: the bridge keeps the newest frame of each message per vehicle
-   and sends it at a configured rate (2 Hz by default, HEARTBEAT at 1 Hz).
-   Manual control streams and bulk transfers are **dropped**.
-3. Batches of frames travel as Offline Protocol messages to the other
-   bridge's address. Reliable batches use the SDK's acknowledged delivery
-   with an expiry (15 s by default). This includes outbound queue time.
-   Receiver reordering and endpoint processing can add delay after SDK
-   delivery. Over a direct link, telemetry is sent once and not retried. With
-   no direct link (for example through a relay), telemetry goes through the
-   SDK's acknowledged delivery with a 3 s expiry instead, so it can be
-   forwarded; set `telemetry_without_direct_link = "drop"` to not send it.
-4. The receiving bridge checks the sender is on its allow list, drops
-   duplicates, and writes each frame to the local endpoints that need it,
-   routing by system and component id the way mavlink-router does.
+## Quick Start
 
-The details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Quickstart (about 10 minutes)
-
-This runs both bridges on one Linux or macOS machine, with a pymavlink
+**Allow about 10 minutes.** This runs both bridges on one Linux or macOS machine, with a pymavlink
 vehicle (or ArduPilot SITL on Linux) on one side and a ground station on
 the other. On real hardware you do the same on two machines and change the
 addresses. CI runs this quickstart exactly as written, with the fake
@@ -253,25 +226,59 @@ mavproxy.py --master=udpout:127.0.0.1:14560
 For two machines, set `listen = "0.0.0.0:14600"` on one side and use the
 other machine's IP in `[[mesh.peers]] host`.
 
-## Install options
+## Building the Bridge
 
-- **Release tarballs** for Linux x86_64, arm64 (Raspberry Pi 4/5 with a
-  64-bit OS, Jetson) and armv7 (32-bit Raspberry Pi OS). Each holds the
-  binary, the systemd unit, example configurations, these docs and the two
-  test scripts the quickstart uses.
-- **Debian packages** (`op-mavlink_<version>-1_<arch>.deb`, for example
-  `op-mavlink_0.1.4-1_arm64.deb`; amd64, arm64, armhf). Install with
-  `sudo apt install ./op-mavlink_0.1.4-1_arm64.deb`. The package installs `/usr/bin/op-mavlink`, a systemd unit
-  (`op-mavlink.service`, not started until you enable it), a starting
-  configuration in `/etc/op-mavlink/op-mavlink.toml`, creates the
-  `op-mavlink` system user (in `dialout`, for serial ports) and generates a
-  store key in `/etc/op-mavlink/store-key.env` (mode 0600).
-- **From source** with `cargo build --release` (Rust 1.89 or newer). Cross
-  builds for arm use [cross](https://github.com/cross-rs/cross):
-  `cross build --release --target aarch64-unknown-linux-gnu`.
+Use Rust 1.89 or newer from the repository root. The release build produces `target/release/op-mavlink`.
 
-Release artifacts are attached to the GitHub Releases of this repository.
-They are not published to any package registry.
+```bash
+cargo build --release --locked
+target/release/op-mavlink --help
+```
+
+For ARM cross-compilation, use [cross](https://github.com/cross-rs/cross) with `cross build --release --target aarch64-unknown-linux-gnu`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  FC[Flight controller<br/>UART or SITL] -- MAVLink --> BA
+  subgraph Drone companion computer
+    BA[op-mavlink<br/>bridge A]
+  end
+  BA <-- "Offline Protocol peer stream<br/>MLS encrypted, TCP over any IP link" --> BB
+  subgraph Ground station
+    BB[op-mavlink<br/>bridge B]
+  end
+  BB -- MAVLink UDP 14550 --> QGC[QGroundControl /<br/>Mission Planner]
+  BB -- MAVLink UDP/TCP --> MP[MAVProxy /<br/>pymavlink scripts]
+```
+
+1. Each bridge reads MAVLink frames from its local endpoints (serial, UDP
+   or TCP) and forwards them as the exact bytes it received. MAVLink 1 and
+   MAVLink 2 both pass through, and MAVLink 2 signatures are never stripped
+   or changed.
+2. Frames are sorted into three classes. Commands, acknowledgements, and
+   the mission, parameter, fence and rally protocols are **reliable**: they
+   go ahead of telemetry and use SDK acknowledgments and retries. The
+   receiving bridge suppresses duplicate batches and waits up to
+   `reorder_hold_ms` (2 s by default) for a missing batch. A batch that
+   arrives after that wait can be delivered out of order. Telemetry is **latest value
+   only**: the bridge keeps the newest frame of each message per vehicle
+   and sends it at a configured rate (2 Hz by default, HEARTBEAT at 1 Hz).
+   Manual control streams and bulk transfers are **dropped**.
+3. Batches of frames travel as Offline Protocol messages to the other
+   bridge's address. Reliable batches use the SDK's acknowledged delivery
+   with an expiry (15 s by default). This includes outbound queue time.
+   Receiver reordering and endpoint processing can add delay after SDK
+   delivery. Over a direct link, telemetry is sent once and not retried. With
+   no direct link (for example through a relay), telemetry goes through the
+   SDK's acknowledged delivery with a 3 s expiry instead, so it can be
+   forwarded; set `telemetry_without_direct_link = "drop"` to not send it.
+4. The receiving bridge checks the sender is on its allow list, drops
+   duplicates, and writes each frame to the local endpoints that need it,
+   routing by system and component id the way mavlink-router does.
+
+The details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Configuration summary
 
@@ -290,6 +297,49 @@ One TOML file per bridge. Every option, with defaults, is in
 Example files: [examples/drone.toml](examples/drone.toml),
 [examples/ground.toml](examples/ground.toml),
 [examples/relay.toml](examples/relay.toml).
+
+## Security model
+
+- **Identity.** Each bridge has an Ed25519 identity key created on first
+  run. Its address (`off1...`) is derived from that key. The key lives in
+  `data_dir/identity`, sealed with the store key; without the store key the
+  directory cannot be opened.
+- **Who can connect.** A bridge accepts TCP connections on `mesh.listen`.
+  The first frame in each direction is a signed identity assertion; a stream
+  that does not prove an address is closed before anything else is read. A
+  proved address that is not in `mesh.allow` or `mesh.peers` is refused
+  before the SDK hears about it, and batches from senders outside the list
+  are dropped. `mesh.allow_any_peer = true` turns this off and is meant for
+  lab use only. Explicit relays stay relay-only in this mode.
+- **What the SDK encrypts.** Every batch of MAVLink frames is sealed with
+  MLS (RFC 9420) in a 1:1 session between the two bridges, so anyone on the
+  network, and a relay in the middle, sees only ciphertext. The receiving
+  bridge learns the sender's address from the MLS session, not from
+  anything a relay could change. This is the SDK's design; CI checks that a
+  correctly configured relay bridge receives no MAVLink, not the
+  cryptography itself.
+- **Relays.** A relay must be configured as relay-only (`relay_allow` on
+  the relay, `mavlink = false` for it on the ends; see
+  [Recipe 6b](docs/INTEGRATION.md#recipe-6b-a-relay-in-the-middle)).
+  Listed as an ordinary peer instead, it becomes a MAVLink peer of both
+  ends: it receives and decrypts their MAVLink and can send commands to the
+  vehicle.
+- **What is exposed on the local network.** The `mesh.listen` TCP port, and
+  any MAVLink endpoint you bind to a non-loopback address. MAVLink endpoints
+  are plain, unauthenticated MAVLink: bind them to `127.0.0.1` or to an
+  interface only your equipment can reach. The bridge makes no other
+  connections; the SDK's telemetry uploader is not compiled in, and the
+  bridge never contacts the internet.
+- **MAVLink signing.** The bridge forwards signed frames byte for byte and
+  never signs or verifies them itself. If you enable MAVLink 2 signing on
+  the autopilot and the ground station, signatures are checked end to end
+  by them, which protects commands even from a compromised bridge. The
+  receiving bridge puts frames from one sender back in the order they were
+  sent, and drops telemetry that was overtaken, so receivers' timestamp
+  checks pass, including across a relay.
+- **What the bridge does not protect against.** A device that holds an
+  allowed identity and its store key, a compromised companion computer, or
+  radio jamming.
 
 ## Limits
 
@@ -361,53 +411,15 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **System ids must be unique** across everything connected through the
   bridges, as MAVLink requires.
 
-## Security model
-
-- **Identity.** Each bridge has an Ed25519 identity key created on first
-  run. Its address (`off1...`) is derived from that key. The key lives in
-  `data_dir/identity`, sealed with the store key; without the store key the
-  directory cannot be opened.
-- **Who can connect.** A bridge accepts TCP connections on `mesh.listen`.
-  The first frame in each direction is a signed identity assertion; a stream
-  that does not prove an address is closed before anything else is read. A
-  proved address that is not in `mesh.allow` or `mesh.peers` is refused
-  before the SDK hears about it, and batches from senders outside the list
-  are dropped. `mesh.allow_any_peer = true` turns this off and is meant for
-  lab use only. Explicit relays stay relay-only in this mode.
-- **What the SDK encrypts.** Every batch of MAVLink frames is sealed with
-  MLS (RFC 9420) in a 1:1 session between the two bridges, so anyone on the
-  network, and a relay in the middle, sees only ciphertext. The receiving
-  bridge learns the sender's address from the MLS session, not from
-  anything a relay could change. This is the SDK's design; CI checks that a
-  correctly configured relay bridge receives no MAVLink, not the
-  cryptography itself.
-- **Relays.** A relay must be configured as relay-only (`relay_allow` on
-  the relay, `mavlink = false` for it on the ends; see
-  [Recipe 6b](docs/INTEGRATION.md#recipe-6b-a-relay-in-the-middle)).
-  Listed as an ordinary peer instead, it becomes a MAVLink peer of both
-  ends: it receives and decrypts their MAVLink and can send commands to the
-  vehicle.
-- **What is exposed on the local network.** The `mesh.listen` TCP port, and
-  any MAVLink endpoint you bind to a non-loopback address. MAVLink endpoints
-  are plain, unauthenticated MAVLink: bind them to `127.0.0.1` or to an
-  interface only your equipment can reach. The bridge makes no other
-  connections; the SDK's telemetry uploader is not compiled in, and the
-  bridge never contacts the internet.
-- **MAVLink signing.** The bridge forwards signed frames byte for byte and
-  never signs or verifies them itself. If you enable MAVLink 2 signing on
-  the autopilot and the ground station, signatures are checked end to end
-  by them, which protects commands even from a compromised bridge. The
-  receiving bridge puts frames from one sender back in the order they were
-  sent, and drops telemetry that was overtaken, so receivers' timestamp
-  checks pass, including across a relay.
-- **What the bridge does not protect against.** A device that holds an
-  allowed identity and its store key, a compromised companion computer, or
-  radio jamming.
-
 ## What is tested
 
 [![Chaos tests on main](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/chaos.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/chaos.yml?query=branch%3Amain)
 [![Soak on main](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/soak.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/soak.yml?query=branch%3Amain)
+
+CI runs unit tests, the quick start and simulated vehicle checks. The chaos and soak workflows measure delivery and recovery under packet loss, outages and sustained traffic.
+
+<details>
+<summary>Test scenarios, measurements and pass criteria</summary>
 
 Workflow `ci` (`.github/workflows/ci.yml`) runs on every pull request and
 on `main`:
@@ -574,6 +586,8 @@ service; it installs the arm64 and armhf packages in an emulated Debian 12
 container (QEMU) and runs `op-mavlink --version` and `op-mavlink check` on
 the installed configuration there (no systemd in the container).
 
+</details>
+
 ## Not yet tested
 
 - Real radios of any kind (IP mesh radios, LTE, Wi-Fi links between two
@@ -618,21 +632,38 @@ the installed configuration there (no systemd in the container).
 | [Architecture](docs/ARCHITECTURE.md) | Frame batching, expiry and receive ordering |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Symptoms, diagnostics and fixes |
 | [SDK limitations](docs/SDK-ASKS.md) | Known constraints and workarounds |
+| [Example configurations](examples) | Starting points for local trials and deployment |
+| [Security model](#security-model) | Peer identity, trust and network exposure |
+| [Test results](#what-is-tested) | CI coverage, [limits](#limits) and [untested scenarios](#not-yet-tested) |
+| [Changelog](CHANGELOG.md) | Changes by version and [release downloads](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases) |
 
-## Development and support
+## Community
 
-- Start with [CONTRIBUTING.md](CONTRIBUTING.md) to build `op-mavlink` and run the tests.
-- Compare the [changelog](CHANGELOG.md) with the [release downloads](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases). Repository access is required.
-- Use [repository issues](https://github.com/Offline-Protocol/offline-protocol-mavlink/issues) for bugs and feature requests. Report security concerns privately through [Offline Protocol](https://offlineprotocol.com).
-- For general SDK questions, visit the [SDK community](https://github.com/Offline-Protocol/offline-protocol-sdk#community). Keep private configurations, logs and credentials out of public channels.
+Join the [developer Discord](https://discord.gg/9TQGrxaPJk) for general SDK questions.
+Use [GitHub issues](https://github.com/Offline-Protocol/offline-protocol-mavlink/issues) for bridge bugs and feature requests.
+Report security concerns privately through [Offline Protocol](https://offlineprotocol.com).
+Keep private logs, configurations and credentials out of public channels.
+
+## Development
+
+Run these checks from the repository root.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test setup and pull request guidelines.
 
 ## License
 
 Copyright © Offline Protocol, Inc.
 
-This adapter is available under the **GNU Affero General Public License v3.0 only**
-([`AGPL-3.0-only`](LICENSE)). For a commercial license covering this adapter,
-contact [Offline Protocol](mailto:legal@offlineprotocol.com).
+The bridge is **dual-licensed**.
+
+- **GNU Affero General Public License v3.0 only** — See [LICENSE](LICENSE) for the AGPL-3.0-only terms.
+- **Commercial license** — Contact [Offline Protocol, Inc.](mailto:legal@offlineprotocol.com) for terms covering this bridge.
 
 The [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk#license) has its own licensing and
 [trademark guidance](https://github.com/Offline-Protocol/offline-protocol-sdk/blob/main/TRADEMARKS.md).
