@@ -7,16 +7,18 @@
 
 # Offline Protocol MAVLink Bridge
 
-> Connect a flight controller and a ground station across separate networks while keeping their existing MAVLink interfaces.
+> Exchange MAVLink telemetry and commands between vehicle and ground networks over a bandwidth-limited IP link.
 
 [![CI](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml?query=branch%3Amain)
 [![release v0.1.4](https://img.shields.io/badge/release-v0.1.4-orange.svg?logo=github)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4)
 [![Rust SDK v0.36.0](https://img.shields.io/badge/Rust%20SDK-v0.36.0-orange.svg?logo=rust)](https://crates.io/crates/offline-protocol/0.36.0)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only%20or%20Commercial-blue.svg)](#license)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey.svg)](#install)
-[![Discord](https://img.shields.io/badge/chat-Discord-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/9TQGrxaPJk)
 
-**Dual-licensed.** Use the bridge under [AGPL-3.0-only](LICENSE) or [request a commercial license](mailto:legal@offlineprotocol.com) from Offline Protocol. See [License](#license) for details.
+One bridge runs on the companion computer and another at the ground station.
+Each presents a local MAVLink interface, so integrators can retain the existing flight controller and ground software while setting traffic priorities for the link.
+
+**Licensing** — [AGPL-3.0-only](LICENSE) or a [commercial agreement](#license) with Offline Protocol, Inc.
 
 ## Features
 
@@ -29,9 +31,15 @@
 - **Delivery and Expiry** — Retry traffic that needs an acknowledgment within a time limit, suppress duplicate batches and wait briefly for missing batches ([ordering](docs/ARCHITECTURE.md)).
 - **End-to-End Encryption** — The [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk) encrypts batches with MLS between the two bridges.
 - **Relay Support** — Let an intermediate bridge forward encrypted traffic without granting it access to the MAVLink data ([example](examples/relay.toml)).
-- **Simulation** — Try a local pymavlink vehicle or connect ArduPilot SITL before using hardware ([quick start](#quick-start)).
+- **Simulation** — Validate the message path with a simulated pymavlink vehicle or ArduPilot SITL ([quick start](#quick-start)).
 
 > **Link limits** — Commands can arrive late, and a missing acknowledgment leaves the outcome uncertain. Use a separate low-latency link for manual stick control and video. See [Limits](#limits).
+
+## Integration assessment
+
+Measure acknowledgment times and expired messages at the expected packet loss and latency. CI covers simulated vehicles and ArduPilot SITL. Validate the target controller, radio and ground station together before deployment.
+
+[Integration guide](docs/INTEGRATION.md) · [Security model](#security-model) · [Test coverage](#what-is-tested) · [Validation gaps](#not-yet-tested)
 
 ## Install
 
@@ -48,11 +56,7 @@ The `op-mavlink.service` unit stays inactive until you start it. Downloads requi
 
 ## Quick Start
 
-**Allow about 10 minutes.** This runs both bridges on one Linux or macOS machine, with a pymavlink
-vehicle (or ArduPilot SITL on Linux) on one side and a ground station on
-the other. On real hardware you do the same on two machines and change the
-addresses. CI runs this quickstart exactly as written, with the fake
-vehicle, on Linux and macOS (`tests/e2e/quickstart.sh`).
+**Local evaluation · 10 minutes.** Run two bridges on one Linux or macOS host with a simulated vehicle and ground station. Confirm that telemetry rates match the configuration and that the ground station receives a command acknowledgment. [CI runs this procedure](tests/e2e/quickstart.sh) on both platforms. Linux x86_64 also supports the ArduPilot SITL example.
 
 ### 1. Get the bridge
 
@@ -79,7 +83,7 @@ export PATH="$PWD/target/release:$PATH"
 
 ### 2. Install the Python tools
 
-The fake vehicle and the checks use pymavlink; MAVProxy is optional:
+The simulated vehicle and verification scripts require pymavlink. MAVProxy is optional.
 
 ```bash
 python3 -m venv .venv
@@ -98,7 +102,7 @@ export OFFLINE_PROTOCOL_STORE_KEY="$(op-mavlink keygen)"
 
 ### 4. Write two configurations
 
-`air.toml`, the vehicle side. The autopilot (SITL, or the fake vehicle)
+`air.toml`, the vehicle side. The autopilot (SITL or the simulated vehicle)
 listens on TCP 5760:
 
 ```toml
@@ -132,7 +136,7 @@ type = "udp-server"
 listen = "127.0.0.1:14560"
 ```
 
-### 5. Let each side allow the other
+### 5. Authorize the peer identities
 
 Print each bridge's address (this creates its identity the first time):
 
@@ -141,9 +145,7 @@ op-mavlink identity -c air.toml       # off1...  (call it AIR)
 op-mavlink identity -c ground.toml    # off1...  (call it GROUND)
 ```
 
-Replace both files with these versions, which add the other side's
-address (one `allow` line in `air.toml`, one `address` line in
-`ground.toml`; put in your real addresses):
+Use the following configurations with the addresses generated above. In `air.toml`, replace `off1...GROUND` with the ground station address. In `ground.toml`, replace `off1...AIR` with the vehicle address.
 
 ```toml
 # air.toml
@@ -177,8 +179,7 @@ type = "udp-server"
 listen = "127.0.0.1:14560"
 ```
 
-A bridge exchanges MAVLink only with addresses it allows. This is what stops
-another device on the network from sending commands to your vehicle.
+With these settings, each bridge accepts MAVLink traffic from the configured peer identity.
 `op-mavlink check -c air.toml` confirms a file is valid.
 
 ### 6. Run
@@ -196,7 +197,7 @@ listens on 5760 (next step). A warning from the SDK on the first run,
 
 ### 7. Connect a vehicle and a ground station
 
-**Option A, any machine: the fake vehicle.** It listens on 5760 like SITL,
+**Option A · pymavlink simulation on Linux or macOS.** The simulator listens on TCP port 5760,
 sends HEARTBEAT and 50 Hz ATTITUDE, and answers commands:
 
 ```bash
@@ -208,7 +209,7 @@ The second command is a ground station that checks HEARTBEAT, rate-limited
 ATTITUDE, a COMMAND_LONG round trip and 20 STATUSTEXT in order, and prints
 `PASS`.
 
-**Option B, Linux x86_64: ArduPilot SITL.** Download and start SITL as in
+**Option B · ArduPilot SITL on Linux x86_64.** Download and start SITL as in
 [docs/INTEGRATION.md, Recipe 5](docs/INTEGRATION.md#recipe-5-ardupilot-sitl-in-a-lab-two-machines-or-two-namespaces)
 (it listens on TCP 5760), then run the same checks CI runs (mission upload
 and readback, GUIDED, arm, takeoff, land):
@@ -217,7 +218,7 @@ and readback, GUIDED, arm, takeoff, land):
 python3 tests/e2e/sitl_check.py --gcs udpout:127.0.0.1:14560
 ```
 
-or watch it in MAVProxy:
+To monitor the simulation in MAVProxy, run the following command.
 
 ```bash
 mavproxy.py --master=udpout:127.0.0.1:14560
@@ -343,7 +344,7 @@ Example files: [examples/drone.toml](examples/drone.toml),
 
 ## Limits
 
-- **Lossy links are slow for commands.** Peer streams are TCP, so a lost
+- **Command latency under packet loss.** Peer streams are TCP, so a lost
   packet holds everything behind it until it is sent again. In CI at 20 %
   loss with 300 ms delay, a quarter of commands took more than 5 s to be
   acknowledged and the longest took 17 s, and now and then a stream still
@@ -632,17 +633,17 @@ the installed configuration there (no systemd in the container).
 | [Architecture](docs/ARCHITECTURE.md) | Frame batching, expiry and receive ordering |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Symptoms, diagnostics and fixes |
 | [SDK limitations](docs/SDK-ASKS.md) | Known constraints and workarounds |
-| [Example configurations](examples) | Starting points for local trials and deployment |
+| [Example configurations](examples) | Reference configurations for evaluation and deployment |
 | [Security model](#security-model) | Peer identity, trust and network exposure |
 | [Test results](#what-is-tested) | CI coverage, [limits](#limits) and [untested scenarios](#not-yet-tested) |
 | [Changelog](CHANGELOG.md) | Changes by version and [release downloads](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases) |
 
-## Community
+## Integration and support
 
-Join the [developer Discord](https://discord.gg/9TQGrxaPJk) for general SDK questions.
-Use [GitHub issues](https://github.com/Offline-Protocol/offline-protocol-mavlink/issues) for bridge bugs and feature requests.
-Report security concerns privately through [Offline Protocol](https://offlineprotocol.com).
-Keep private logs, configurations and credentials out of public channels.
+- **Deployment planning** — Review the [integration guide](docs/INTEGRATION.md), [security model](#security-model) and [operating limits](#limits).
+- **Technical issues** — Use [GitHub Issues](https://github.com/Offline-Protocol/offline-protocol-mavlink/issues) to report a reproducible problem. Include the adapter version, platform and sanitized configuration.
+- **Security reports** — Request a private reporting channel through [Offline Protocol](https://offlineprotocol.com). Keep credentials, network details and operational logs out of issue reports.
+- **Commercial licensing** — Contact [legal@offlineprotocol.com](mailto:legal@offlineprotocol.com) with the intended deployment and distribution model.
 
 ## Development
 
