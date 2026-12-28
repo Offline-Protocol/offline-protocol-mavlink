@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Ground-side recorder and checker for the bridge restart test.
 
 record: listens for a ground bridge's udp-client endpoint, sends a GCS

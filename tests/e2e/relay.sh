@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Three bridges in a chain: air -- relay -- ground. Air and ground share no
 # network and hold no stream to each other; the only way between them is the
 # SDK's mesh forwarding through the relay bridge. The relay has no MAVLink

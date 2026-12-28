@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # End-to-end run: two op-mavlink bridges in separate network namespaces,
 # joined only by the Offline Protocol peer stream.
 #

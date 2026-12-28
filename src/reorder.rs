@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Putting batches back in the order they were sent.
 //!
 //! The SDK delivers each message on its own: a reliable batch can be resent,

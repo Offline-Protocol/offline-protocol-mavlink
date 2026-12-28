@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Hostile and malformed input for every parser the bridge runs on bytes it
 //! did not produce: the MAVLink frame scanner (serial, TCP and UDP
 //! endpoints), the batch codec (what arrives from the mesh), the receive

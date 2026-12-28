@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The Offline Protocol engine, on its own thread.
 //!
 //! The engine is the SDK's `OfflineProtocol`. It owns identity, MLS

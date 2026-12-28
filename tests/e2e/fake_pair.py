@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Two pymavlink endpoints on either side of two bridges, no autopilot.
 
 The "vehicle" (sysid 1) sends HEARTBEAT at 1 Hz and ATTITUDE at 50 Hz, and

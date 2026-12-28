@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Two bridges in separate network namespaces (see netns.sh), a pymavlink
 # vehicle (HEARTBEAT, 50 Hz ATTITUDE, a numbered STATUSTEXT every second,
 # MAVLink 2 signing) and a ground station that sends a numbered COMMAND_LONG

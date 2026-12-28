@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! How a batch of MAVLink frames travels inside one SDK message.
 //!
 //! The SDK's message content is text, so a batch is `opmav2:` followed by

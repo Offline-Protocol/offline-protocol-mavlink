@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MAVLink frame scanning.
 //!
 //! The bridge forwards frames as the exact bytes it received. It never

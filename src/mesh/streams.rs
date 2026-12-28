@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Peer streams over TCP: the SDK's peer-stream framing
 //! (`docs/spec/stream-framing.md` in the SDK) on sockets this bridge owns.
 //!

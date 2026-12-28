@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Two bridges on one machine over loopback, a fake vehicle and ground station
 # in one process. Runs on Linux and macOS (no namespaces, no sudo).
 #   loopback.sh <op-mavlink> <python>

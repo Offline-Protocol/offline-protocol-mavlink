@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Two Linux network namespaces joined by one veth pair, "air" (10.42.0.2) and
 # "ground" (10.42.0.1). Only TCP port 14600 (the bridges' peer streams) may
 # cross; everything else between them is dropped, so MAVLink can only get

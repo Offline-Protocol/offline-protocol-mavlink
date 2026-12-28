@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Four bridges at once: two vehicles and two ground stations, each in its
 # own network namespace on one virtual switch. Only TCP 14600 (the peer
 # streams) is let in anywhere, so MAVLink crosses only through the SDK.

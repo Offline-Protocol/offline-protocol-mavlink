@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Soak: two bridges in namespaces (see netns.sh) on a link with 20 ms delay
 # and 1% loss, carrying a vehicle's HEARTBEAT, 50 Hz ATTITUDE, 100 Hz of
 # NAMED_VALUE_FLOAT over 300 names, and a numbered STATUSTEXT every second,

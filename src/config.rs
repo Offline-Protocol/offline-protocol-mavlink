@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! TOML configuration. Every option is documented in docs/CONFIGURATION.md.
 
 use std::collections::BTreeMap;

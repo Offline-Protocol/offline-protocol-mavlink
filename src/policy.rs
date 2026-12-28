@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Which messages cross the mesh, how, and how often.
 //!
 //! Every MAVLink message id falls in one of three classes:

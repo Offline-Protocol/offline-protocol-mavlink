@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Hostile traffic against a running bridge, for tests/e2e/chaos.sh.
 
 crowd      many local clients at once: UDP clients from distinct ports

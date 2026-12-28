@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local MAVLink endpoints: UDP, TCP and serial.
 //!
 //! Each endpoint reads frames into the bridge and writes the frames the

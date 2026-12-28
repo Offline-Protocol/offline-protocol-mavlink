@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! How far a peer's clock is ahead of this bridge's.
 //!
 //! The SDK puts the expiry of a message (`expires_at_ms`) on the frame as a

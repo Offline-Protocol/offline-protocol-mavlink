@@ -60,7 +60,7 @@ PYTHON=.venv/bin/python tests/e2e/restart.sh target/debug/op-mavlink   # needs f
 
 ## License of contributions
 
-op-mavlink is offered under the AGPL-3.0 and under a commercial license from
+op-mavlink is offered under the AGPL-3.0-only and under a commercial license from
 Offline Protocol, Inc., so a contribution has to be available under both.
 The maintainers will tell you how to confirm that on your first pull
 request.

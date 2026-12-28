@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Traffic, recording and checks for the impairment, restart, flood and
 multi-bridge tests (tests/e2e/chaos.sh, multi.sh, soak.sh).
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Routing by system and component id, and loop prevention.
 //!
 //! The bridge learns where each system lives from the frames it sees: a

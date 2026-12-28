@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # The README quickstart, step by step, with the fake vehicle (step 7,
 # option A). The configuration text below must stay identical to the
 # README's. Runs on Linux and macOS (no namespaces, no sudo).

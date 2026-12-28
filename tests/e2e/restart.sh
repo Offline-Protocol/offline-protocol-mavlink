@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Bridge restarts. Two bridges in separate network namespaces (as run.sh), a
 # pymavlink vehicle that sends HEARTBEAT, ATTITUDE and a numbered STATUSTEXT
 # every second, and a ground-side recorder. Then, in order:

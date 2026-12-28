@@ -112,7 +112,8 @@ jobs:
           set -euo pipefail
           docker run --privileged --rm tonistiigi/binfmt --install arm64,arm >/dev/null
           platform=linux/arm64; [ "${{ matrix.deb_arch }}" = armhf ] && platform=linux/arm/v7
-          docker run --rm --platform "$platform" -v "$PWD/dist:/dist:ro" debian:bookworm bash -euxc '
+          # Shell tracing would print the store key when the package environment is loaded.
+          docker run --rm --platform "$platform" -v "$PWD/dist:/dist:ro" debian:bookworm bash -euc '
             apt-get update -qq
             apt-get install -y -qq /dist/op-mavlink_*_${{ matrix.deb_arch }}.deb >/dev/null
             uname -m

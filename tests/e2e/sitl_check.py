@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Ground-station checks against ArduPilot SITL through two op-mavlink bridges.
 
 Connects to the ground bridge and proves, against a real autopilot:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Per-peer outbound scheduling: priority, latest-value coalescing, rate
 //! limits and a byte budget.
 //!

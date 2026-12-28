@@ -37,6 +37,8 @@ Each presents a local MAVLink interface, so integrators can retain the existing 
 
 ## Integration assessment
 
+The bridge uses the published [MAVLink common](https://mavlink.io/en/messages/common.html) and [ArduPilotMega](https://mavlink.io/en/messages/ardupilotmega.html) definitions. It routes frames by system and component ID, applies delivery policies and preserves the original frame bytes. It can carry commands, missions and unknown dialect messages. The [mesh envelope](docs/ARCHITECTURE.md) is specific to this bridge. Enforce command authorization at the endpoints.
+
 Measure acknowledgment times and expired messages at the expected packet loss and latency. CI covers simulated vehicles and ArduPilot SITL. Validate the target controller, radio and ground station together before deployment.
 
 [Integration guide](docs/INTEGRATION.md) · [Security model](#security-model) · [Test coverage](#what-is-tested) · [Validation gaps](#not-yet-tested)
@@ -644,6 +646,12 @@ the installed configuration there (no systemd in the container).
 - **Technical issues** — Use [GitHub Issues](https://github.com/Offline-Protocol/offline-protocol-mavlink/issues) to report a reproducible problem. Include the adapter version, platform and sanitized configuration.
 - **Security reports** — Request a private reporting channel through [Offline Protocol](https://offlineprotocol.com). Keep credentials, network details and operational logs out of issue reports.
 - **Commercial licensing** — Contact [legal@offlineprotocol.com](mailto:legal@offlineprotocol.com) with the intended deployment and distribution model.
+
+## Support and trade compliance
+
+The public repository provides software **as is**. It includes no dedicated technical support, custom integration or hosted services. Offline Protocol does not provide those services to restricted parties, in restricted jurisdictions or for restricted end uses where applicable sanctions or export controls prohibit them.
+
+Use GitHub Issues for reproducible software defects and feature proposals. Share only synthetic examples. For U.S. guidance, consult [OFAC sanctions programs](https://ofac.treasury.gov/sanctions-programs-and-country-information) and [EAR Part 746](https://www.bis.gov/regulations/ear/746).
 
 ## Development
 

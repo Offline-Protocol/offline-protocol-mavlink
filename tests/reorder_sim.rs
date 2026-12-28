@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Randomised check of the receive-side ordering (src/reorder.rs): one
 //! sender, one receiver, a network that delays, reorders, duplicates and
 //! drops, and sender restarts whose session id goes up or, with no session

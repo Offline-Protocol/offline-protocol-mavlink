@@ -5,7 +5,14 @@ All notable changes to op-mavlink are recorded here. Versions follow
 
 ## [Unreleased]
 
+### Changed
+
+- Identify first-party source files with the AGPL-3.0-only SPDX header.
+- Clarify the scope of support and trade restrictions in the README and issue templates.
+
 ### Fixed
+
+- Disable shell tracing when verifying ARM packages so installer-generated store keys stay out of CI logs.
 
 - Exit with an error if the mesh engine stops unexpectedly so that the
   service manager can restart the bridge.

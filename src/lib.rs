@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! op-mavlink: carry MAVLink between vehicles and ground stations over the
 //! Offline Protocol mesh.
 //!

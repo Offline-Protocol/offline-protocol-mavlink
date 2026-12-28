@@ -32,7 +32,7 @@ distribution" is done.
      whether a notification or license is needed, and any destinations or
      parties that must be excluded, before anything is downloadable by the
      public. See also the SDK's `EXPORT.md`.
-   - Licensing: AGPL-3.0 notices, third-party notices for every bundled
+   - Licensing: AGPL-3.0-only notices, third-party notices for every bundled
      crate (generate with `cargo about` or `cargo deny`), and the
      commercial-license wording.
    - Trademark use of "MAVLink", "ArduPilot", "PX4", "QGroundControl" and
