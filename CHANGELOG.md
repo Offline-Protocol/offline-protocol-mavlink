@@ -3,6 +3,19 @@
 All notable changes to op-mavlink are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-28
+
+Documentation and test only; the bridge is the same as 0.1.3.
+
+### Changed
+
+- README: 0.1.3 said the 20 % loss, 300 ms chaos scenario acknowledged at
+  least 95 % of commands. It does not always: in 12 runs, 87 to 100 %, and
+  in one a stream stalled until it was dropped, so 12 of 94 commands and
+  26 STATUSTEXT expired. The scenario now promises no harm during the
+  impairment and full delivery after it, like the 50 % loss one, and
+  README Limits says how lossy links behave.
+
 ## [0.1.3] - 2026-12-28
 
 One fix for lossy links. Nothing on the wire changed; 0.1.3 and 0.1.2
