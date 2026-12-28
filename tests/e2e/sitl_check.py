@@ -220,15 +220,23 @@ class Check:
                     # stations ignore this ack too).
                     self.results["mission_out_of_sequence_acks"] = self.results.get("mission_out_of_sequence_acks", 0) + 1
                     continue
-                if (msg.type == M.MAV_MISSION_OPERATION_CANCELLED
+                if (msg.type in (M.MAV_MISSION_OPERATION_CANCELLED, M.MAV_MISSION_ERROR)
                         and self.results.get("mission_upload_restarts", 0) < 3):
                     # ArduPilot cancels a transfer when a requested item
                     # does not arrive within its timeout; at 20 % loss one
                     # TCP retransmission backoff can outlast it. Ground
                     # stations then upload again, so the check does too
-                    # (at most three restarts in all, reported).
+                    # (at most three restarts in all, reported). Items of
+                    # the cancelled transfer still on the way get
+                    # MAV_MISSION_ERROR (no transfer in progress), so let
+                    # them drain for a few round trips first, and treat a
+                    # stray error the same way.
                     self.results["mission_upload_restarts"] = self.results.get("mission_upload_restarts", 0) + 1
-                    log("mission upload cancelled by the vehicle after items %s; uploading again" % sorted(sent))
+                    log("mission upload ended by the vehicle (ack %d) after items %s; uploading again"
+                        % (msg.type, sorted(sent)))
+                    drain = time.time() + 5
+                    while time.time() < drain:
+                        self.recv(["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"], drain - time.time())
                     sent = set()
                     self.m.mav.mission_count_send(1, 1, len(items), M.MAV_MISSION_TYPE_MISSION)
                     continue
