@@ -39,6 +39,14 @@ Only a relay with no MAVLink peers may run without an endpoint. If this
 bridge is meant to be a relay, list the end bridges in `mesh.relay_allow`
 (or as `[[mesh.peers]]` with `mavlink = false`), not in `mesh.allow`.
 
+## The bridge exits with `the mesh engine stopped unexpectedly`
+
+The engine thread ended while the bridge was running. Check the preceding
+log entries for the cause. The packaged systemd service restarts the
+bridge. If you run it directly, restart it after resolving the error.
+A peer disconnecting or a temporary loss of connectivity does not trigger
+this exit.
+
 ## Warnings you can ignore
 
 **`Key package private key no longer in provider storage, pruning stale entry`**

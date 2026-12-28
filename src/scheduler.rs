@@ -3,7 +3,7 @@
 //!
 //! Each peer has a reliable queue and a latest-value table. On every flush:
 //!
-//! 1. Every queued reliable frame is taken, whatever the budget. It still
+//! 1. Every unexpired reliable frame is taken, whatever the budget. It still
 //!    spends the budget, so telemetry gives way to it.
 //! 2. Latest-class frames whose rate interval has passed are taken while
 //!    budget remains, the one waiting longest first. A frame that arrives
@@ -70,6 +70,8 @@ pub struct Batch {
     pub frames: Vec<Vec<u8>>,
     /// Whether any frame is a command-family message.
     pub critical: bool,
+    /// Time the oldest reliable frame spent in the outbound queue.
+    pub reliable_age: Duration,
 }
 
 /// Counters.
@@ -79,6 +81,8 @@ pub struct QueueStats {
     pub reliable_in: u64,
     /// Reliable frames dropped because the queue was full.
     pub reliable_overflow: u64,
+    /// Reliable frames that expired before reaching the SDK.
+    pub reliable_expired: u64,
     /// Latest-class frames offered.
     pub latest_in: u64,
     /// Latest-class frames replaced by a newer value before sending.
@@ -152,7 +156,7 @@ struct Pending {
 /// Outbound state for one peer.
 pub struct PeerQueue {
     limits: Limits,
-    reliable: VecDeque<(u64, Vec<u8>, bool)>,
+    reliable: VecDeque<(Pending, bool)>,
     seq: u64,
     latest: HashMap<LatestKey, Pending>,
     last_sent: HashMap<LatestKey, Instant>,
@@ -182,13 +186,24 @@ impl PeerQueue {
 
     /// Queues a reliable frame.
     pub fn push_reliable(&mut self, bytes: Vec<u8>, critical: bool) {
+        self.push_reliable_at(bytes, critical, Instant::now());
+    }
+
+    pub(crate) fn push_reliable_at(&mut self, bytes: Vec<u8>, critical: bool, at: Instant) {
         self.stats.reliable_in += 1;
         if self.reliable.len() >= self.limits.reliable_cap {
             self.reliable.pop_front();
             self.stats.reliable_overflow += 1;
         }
         self.seq += 1;
-        self.reliable.push_back((self.seq, bytes, critical));
+        self.reliable.push_back((
+            Pending {
+                seq: self.seq,
+                at,
+                bytes,
+            },
+            critical,
+        ));
     }
 
     /// Offers a latest-class frame, replacing any unsent value for its key.
@@ -276,18 +291,31 @@ impl PeerQueue {
         policy: &Policy,
         latest_allowed: bool,
     ) -> Vec<Batch> {
+        self.poll_with_ttl(now, policy, latest_allowed, Duration::MAX)
+    }
+
+    pub(crate) fn poll_with_ttl(
+        &mut self,
+        now: Instant,
+        policy: &Policy,
+        latest_allowed: bool,
+        reliable_ttl: Duration,
+    ) -> Vec<Batch> {
         self.refill(now);
         if !latest_allowed && !self.latest.is_empty() {
             self.stats.backlogged += 1;
             self.tokens = self.tokens.min(0.0);
         }
 
-        // (arrival seq, reliable?, critical, bytes)
-        let mut taken: Vec<(u64, bool, bool, Vec<u8>)> = Vec::new();
+        let mut taken: Vec<(Pending, Kind, bool)> = Vec::new();
         let mut reliable_bytes = 0usize;
-        while let Some((seq, f, c)) = self.reliable.pop_front() {
-            reliable_bytes += f.len() + 2;
-            taken.push((seq, true, c, f));
+        while let Some((frame, critical)) = self.reliable.pop_front() {
+            if now.saturating_duration_since(frame.at) >= reliable_ttl {
+                self.stats.reliable_expired += 1;
+                continue;
+            }
+            reliable_bytes += frame.bytes.len() + 2;
+            taken.push((frame, Kind::Reliable, critical));
         }
         if reliable_bytes > 0 {
             let messages = reliable_bytes.div_ceil(self.limits.max_batch_bytes) as u64;
@@ -345,7 +373,7 @@ impl PeerQueue {
                 let p = self.latest.remove(&key).expect("due key exists");
                 budget -= cost;
                 size += len;
-                taken.push((p.seq, false, false, p.bytes));
+                taken.push((p, Kind::Latest, false));
                 self.last_sent.insert(key, now);
             }
             if size > 0 {
@@ -358,10 +386,10 @@ impl PeerQueue {
         }
         // Signed values overtaken by a newer frame from the same sender.
         let mut newest: HashMap<(u8, u8), u64> = HashMap::new();
-        for (seq, _, _, bytes) in &taken {
-            if let Some(s) = sender_of(bytes) {
-                let e = newest.entry(s).or_insert(*seq);
-                *e = (*e).max(*seq);
+        for (frame, _, _) in &taken {
+            if let Some(s) = sender_of(&frame.bytes) {
+                let e = newest.entry(s).or_insert(frame.seq);
+                *e = (*e).max(frame.seq);
             }
         }
         if !newest.is_empty() && !self.latest.is_empty() {
@@ -387,7 +415,7 @@ impl PeerQueue {
                     });
                 if heartbeat_due {
                     size += p.bytes.len() + 2;
-                    taken.push((p.seq, false, false, p.bytes));
+                    taken.push((p, Kind::Latest, false));
                     self.last_sent.insert(key, now);
                 } else {
                     self.stats.overtaken += 1;
@@ -404,20 +432,28 @@ impl PeerQueue {
                 .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(60));
         }
 
-        taken.sort_by_key(|t| t.0);
+        taken.sort_by_key(|(frame, _, _)| frame.seq);
         let mut out: Vec<Batch> = Vec::new();
         let mut size = 0usize;
-        for (_, reliable, critical, bytes) in taken {
-            let kind = if reliable {
-                Kind::Reliable
+        for (frame, kind, critical) in taken {
+            let bytes = frame.bytes;
+            let reliable_age = if kind == Kind::Reliable {
+                now.saturating_duration_since(frame.at)
             } else {
-                Kind::Latest
+                Duration::ZERO
             };
             let len = bytes.len() + 2;
             self.stats.frames_out += 1;
             self.stats.bytes_out += len as u64;
             match out.last_mut() {
-                Some(b) if b.kind == kind && size + len <= self.limits.max_batch_bytes => {
+                // One SDK expiry per batch. Cap the time a fresh frame can
+                // lose by sharing a batch with an older one at one default flush.
+                Some(b)
+                    if b.kind == kind
+                        && size + len <= self.limits.max_batch_bytes
+                        && b.reliable_age.abs_diff(reliable_age) <= Duration::from_millis(50) =>
+                {
+                    b.reliable_age = b.reliable_age.max(reliable_age);
                     b.frames.push(bytes);
                     b.critical |= critical;
                     size += len;
@@ -427,6 +463,7 @@ impl PeerQueue {
                         kind,
                         frames: vec![bytes],
                         critical,
+                        reliable_age,
                     });
                     size = len;
                 }
@@ -769,6 +806,25 @@ mod tests {
         let out = q.poll(t0 + Duration::from_millis(2_900), &policy());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].kind, Kind::Latest);
+    }
+
+    #[test]
+    fn batches_limit_how_much_lifetime_a_newer_frame_gives_up() {
+        let start = Instant::now();
+        let mut limits = limits(4096);
+        limits.reliable_cap = 5;
+        let mut q = PeerQueue::new(limits, start);
+        for ms in [0, 1, 51, 52, 999] {
+            q.push_reliable_at(vec![1], false, start + Duration::from_millis(ms));
+        }
+        let ttl = Duration::from_secs(1);
+        let batches = q.poll_with_ttl(start + ttl, &policy(), true, ttl);
+        assert_eq!(q.stats.reliable_expired, 1);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].frames.len(), 2);
+        assert_eq!(batches[0].reliable_age, Duration::from_millis(999));
+        assert_eq!(batches[1].reliable_age, Duration::from_millis(948));
+        assert_eq!(batches[2].reliable_age, Duration::from_millis(1));
     }
 
     #[test]
