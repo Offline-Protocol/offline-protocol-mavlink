@@ -56,8 +56,9 @@ flowchart LR
    Manual control streams and bulk transfers are **dropped**.
 3. Batches of frames travel as Offline Protocol messages to the other
    bridge's address. Reliable batches use the SDK's acknowledged delivery
-   with an expiry (15 s by default), so a stale command is never acted on
-   late. Over a direct link, telemetry is sent once and not retried. With
+   with an expiry (15 s by default). This includes outbound queue time.
+   Receiver reordering and endpoint processing can add delay after SDK
+   delivery. Over a direct link, telemetry is sent once and not retried. With
    no direct link (for example through a relay), telemetry goes through the
    SDK's acknowledged delivery with a 3 s expiry instead, so it can be
    forwarded; set `telemetry_without_direct_link = "drop"` to not send it.
@@ -294,8 +295,9 @@ Example files: [examples/drone.toml](examples/drone.toml),
   HEARTBEAT, 12 of 94 commands and 26 STATUSTEXT expired after
   `command_ttl_ms`, 15 s). A longer `command_ttl_ms` keeps them, but then
   delivers commands that late. At 50 % loss the link went down and came
-  back when the loss stopped. Ground stations retry, and the bridge never
-  delivers a command twice.
+  back when the loss stopped. The bridge suppresses duplicate batches.
+  A ground station retry can be a new command. A missing acknowledgment
+  does not establish whether the original command arrived.
 - **Storage speed.** The SDK flushes its state to `data_dir` on the thread
   that moves every message, so slow storage stalls traffic both ways. Use
   an SSD, eMMC or a high-endurance SD card (see docs/INTEGRATION.md,
@@ -504,10 +506,15 @@ MAVLink 2 signing on, `data_dir` on tmpfs, and applies one scenario:
   every endpoint and the peer-stream port; a copied identity assertion
   presented once a second for 40 s.
 
-Every scenario checks that no STATUSTEXT, command or COMMAND_ACK arrives
-twice, that no signed frame is rejected, that each bridge stays under
-150 MB resident and 256 open files and is still running at the end, plus
-the scenario's own delivery, ordering and recovery limits. On the 0.1.2
+The scenarios check for duplicate STATUSTEXT, commands and COMMAND_ACKs.
+An invalid signature always fails the test. A receiver can also reject an
+older signed frame after receiving a newer one. For the numbered messages
+above, that rejection fails the test when delivery was required. During
+declared outages, the test reports such rejections separately. The report
+lists total commands and acknowledgments alongside the subset required to
+arrive. Each bridge must stay under 150 MB resident and 256 open files
+and still be running at the end. Each scenario also has its own delivery,
+ordering and recovery limits. On the 0.1.2
 code every STATUSTEXT owed and every command was delivered in every
 scenario. The longest HEARTBEAT gap outside a declared outage was 1.05 s,
 except 1.23 s at 5 % loss, 1.33 s at 300 ms delay and 3.03 s at 20 % loss.
