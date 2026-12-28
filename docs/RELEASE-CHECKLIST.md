@@ -11,7 +11,9 @@ distribution" is done.
 1. `main` is green in the `ci` workflow, on the commit to be tagged.
 2. `CHANGELOG.md` has a section for the version, and `Cargo.toml` carries
    the same version.
-3. README "What is tested" and "Not yet tested" match what CI runs today.
+3. Check the README release and SDK badges, download links and package
+   examples against this release. Confirm that "What is tested" and
+   "Not yet tested" match what CI runs today.
 4. Tag `vX.Y.Z` on `main` and push the tag. The `release` workflow builds
    the x86_64, arm64 and armv7 tarballs and Debian packages, checks that
    this checklist is not in them, installs the amd64 package and starts the

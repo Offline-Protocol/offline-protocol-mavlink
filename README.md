@@ -1,28 +1,34 @@
-# op-mavlink
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Offline-Protocol/offline-protocol-sdk/0f8df3f605ef7780cda600639d70e7d3983f92fc/docs/assets/logo-white.png">
+    <img src="https://raw.githubusercontent.com/Offline-Protocol/offline-protocol-sdk/0f8df3f605ef7780cda600639d70e7d3983f92fc/docs/assets/logo-black.png" width="120" alt="Offline Protocol logo">
+  </picture>
+</p>
 
-op-mavlink carries MAVLink between drones and ground stations when they are
-not on the same network. You run one bridge on the drone's companion computer
-(a Raspberry Pi or Jetson running Linux) and one on the ground station
-machine. The two bridges reach each other through the
-[Offline Protocol](https://offlineprotocol.com) SDK, which handles identity,
-end-to-end encryption, acknowledgement, retry and store-and-forward. Your
-ground software (QGroundControl, Mission Planner, MAVProxy, pymavlink
-scripts) and your flight controller keep speaking plain MAVLink on their own
-side and do not need to change.
+# Offline Protocol MAVLink Bridge
 
-It is meant for telemetry, missions, parameters and commands. It is not for
-manual stick control or video: those need a low-latency link with steady
-bandwidth, and a mesh hop over Bluetooth or a long-range radio can carry only
-a few kilobytes per second.
+> Connect a flight controller and a ground station across separate networks while keeping their existing MAVLink interfaces.
 
-Who it is for:
+[![CI on main](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml?query=branch%3Amain)
+[![release v0.1.4](https://img.shields.io/badge/release-v0.1.4-0969da.svg)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4)
+[![SDK 0.36.0](https://img.shields.io/badge/SDK-0.36.0-036672.svg)](https://github.com/Offline-Protocol/offline-protocol-sdk/releases/tag/v0.36.0)
+[![license AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](#license)
+[![platforms Linux | macOS](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey.svg)](#install-options)
 
-- Teams flying vehicles beyond the reach of one Wi-Fi network, over an IP
-  mesh radio, a private LTE network, or a chain of devices.
-- Integrators who want MAVLink over an encrypted, authenticated link with
-  device identities, without running a VPN.
-- Developers who already use mavlink-router or MAVProxy and want the same
-  endpoint model over an Offline Protocol mesh.
+[**Quickstart**](#quickstart-about-10-minutes) · [Install](#install-options) · [Configuration](#configuration-summary) · [Examples](examples) · [Security](#security-model) · [Limits](#limits) · [Tests](#what-is-tested) · [Documentation](#documentation)
+
+## Features
+
+Run `op-mavlink` on a companion computer and on the ground station.
+The bridges use the [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk)
+for encrypted delivery. QGroundControl, Mission Planner and MAVProxy
+continue to speak MAVLink locally.
+
+- **Keep frames intact.** Forward MAVLink 1 and 2 over serial, UDP or TCP while preserving MAVLink 2 signatures.
+- **Prioritize traffic.** Give commands, acknowledgments, missions and parameters priority over rate-limited telemetry.
+- **Route by vehicle and component.** Connect multiple local endpoints and choose which peers can exchange traffic.
+
+> **Link limits.** Delivery time varies with link conditions. Manual stick control and video require a separate low-latency link. See [Limits](#limits).
 
 ## How it works
 
@@ -46,11 +52,10 @@ flowchart LR
    or changed.
 2. Frames are sorted into three classes. Commands, acknowledgements, and
    the mission, parameter, fence and rally protocols are **reliable**: they
-   go ahead of telemetry, are acknowledged and retried by the SDK, and the
-   receiving bridge delivers each one once and in send order. If one is
-   lost for longer than `reorder_hold_ms` (2 s), the bridge stops waiting
-   for it and delivers the ones behind it; if the lost one still turns up
-   later, it is delivered then, out of order. Telemetry is **latest value
+   go ahead of telemetry and use SDK acknowledgments and retries. The
+   receiving bridge suppresses duplicate batches and waits up to
+   `reorder_hold_ms` (2 s by default) for a missing batch. A batch that
+   arrives after that wait can be delivered out of order. Telemetry is **latest value
    only**: the bridge keeps the newest frame of each message per vehicle
    and sends it at a configured rate (2 Hz by default, HEARTBEAT at 1 Hz).
    Manual control streams and bulk transfers are **dropped**.
@@ -78,13 +83,14 @@ vehicle, on Linux and macOS (`tests/e2e/quickstart.sh`).
 
 ### 1. Get the bridge
 
-From a release (Linux x86_64, arm64, armv7): unpack the tarball and work
-inside its directory, which holds `op-mavlink`, these docs and the two test
-scripts used below (`tests/e2e/fake_pair.py`, `tests/e2e/sitl_check.py`):
+The [private release](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4) includes Linux archives for x86_64, arm64 and armv7.
+Sign in to the GitHub CLI with repository access. For Linux x86_64,
+download and unpack the archive, which includes the bridge and test scripts.
 
 ```bash
-tar xzf op-mavlink-0.1.1-linux-x86_64.tar.gz
-cd op-mavlink-0.1.1-linux-x86_64
+gh release download v0.1.4 -R Offline-Protocol/offline-protocol-mavlink -p 'op-mavlink-0.1.4-linux-x86_64.tar.gz'
+tar xzf op-mavlink-0.1.4-linux-x86_64.tar.gz
+cd op-mavlink-0.1.4-linux-x86_64
 export PATH="$PWD:$PATH"
 ```
 
@@ -254,8 +260,8 @@ other machine's IP in `[[mesh.peers]] host`.
   binary, the systemd unit, example configurations, these docs and the two
   test scripts the quickstart uses.
 - **Debian packages** (`op-mavlink_<version>-1_<arch>.deb`, for example
-  `op-mavlink_0.1.1-1_arm64.deb`; amd64, arm64, armhf). Install with
-  `sudo apt install ./op-mavlink_0.1.1-1_arm64.deb`. The package installs `/usr/bin/op-mavlink`, a systemd unit
+  `op-mavlink_0.1.4-1_arm64.deb`; amd64, arm64, armhf). Install with
+  `sudo apt install ./op-mavlink_0.1.4-1_arm64.deb`. The package installs `/usr/bin/op-mavlink`, a systemd unit
   (`op-mavlink.service`, not started until you enable it), a starting
   configuration in `/etc/op-mavlink/op-mavlink.toml`, creates the
   `op-mavlink` system user (in `dialout`, for serial ports) and generates a
@@ -399,6 +405,9 @@ Example files: [examples/drone.toml](examples/drone.toml),
   radio jamming.
 
 ## What is tested
+
+[![Chaos tests on main](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/chaos.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/chaos.yml?query=branch%3Amain)
+[![Soak on main](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/soak.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/soak.yml?query=branch%3Amain)
 
 Workflow `ci` (`.github/workflows/ci.yml`) runs on every pull request and
 on `main`:
@@ -602,22 +611,28 @@ the installed configuration there (no systemd in the container).
 
 ## Documentation
 
-- [docs/INTEGRATION.md](docs/INTEGRATION.md): deployment recipes
-  (companion computer with mavlink-router, QGroundControl, MAVProxy, SITL in
-  a lab, several vehicles, systemd).
-- [docs/CONFIGURATION.md](docs/CONFIGURATION.md): every option.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): message flow, priority,
-  rate limiting, deduplication, failure handling.
-- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): symptoms and fixes.
-- [docs/SDK-ASKS.md](docs/SDK-ASKS.md): what this bridge works around in
-  the SDK today.
-- [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md).
+| Guide | What it covers |
+|---|---|
+| [Integration](docs/INTEGRATION.md) | Companion computers, routers, ground stations and SITL |
+| [Configuration](docs/CONFIGURATION.md) | Endpoints, routing, traffic classes and bandwidth limits |
+| [Architecture](docs/ARCHITECTURE.md) | Frame batching, expiry and receive ordering |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Symptoms, diagnostics and fixes |
+| [SDK limitations](docs/SDK-ASKS.md) | Known constraints and workarounds |
+
+## Development and support
+
+- Start with [CONTRIBUTING.md](CONTRIBUTING.md) to build `op-mavlink` and run the tests.
+- Compare the [changelog](CHANGELOG.md) with the [release downloads](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases). Repository access is required.
+- Use [repository issues](https://github.com/Offline-Protocol/offline-protocol-mavlink/issues) for bugs and feature requests. Report security concerns privately through [Offline Protocol](https://offlineprotocol.com).
+- For general SDK questions, visit the [SDK community](https://github.com/Offline-Protocol/offline-protocol-sdk#community). Keep private configurations, logs and credentials out of public channels.
 
 ## License
 
-op-mavlink is licensed under the GNU Affero General Public License v3.0
-(AGPL-3.0-only); the full text is in [LICENSE](LICENSE). If you cannot meet
-the AGPL's terms, for example to ship it inside a closed-source product, a
-commercial license is available from Offline Protocol, Inc.:
-https://offlineprotocol.com. The Offline Protocol SDK it builds on is
-licensed the same way.
+Copyright © Offline Protocol, Inc.
+
+This adapter is available under the **GNU Affero General Public License v3.0 only**
+([`AGPL-3.0-only`](LICENSE)). For a commercial license covering this adapter,
+contact [Offline Protocol](mailto:legal@offlineprotocol.com).
+
+The [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk#license) has its own licensing and
+[trademark guidance](https://github.com/Offline-Protocol/offline-protocol-sdk/blob/main/TRADEMARKS.md).
