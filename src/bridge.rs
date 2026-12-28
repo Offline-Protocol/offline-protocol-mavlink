@@ -396,8 +396,17 @@ pub fn engine_settings(config: &Config) -> Result<EngineSettings> {
 pub async fn run(config: Config) -> Result<()> {
     let settings = engine_settings(&config)?;
     let policy = config.policy()?;
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
     let engine = engine::spawn(settings, out_tx)?;
+    run_with_engine(config, policy, engine, out_rx).await
+}
+
+async fn run_with_engine(
+    config: Config,
+    policy: Policy,
+    engine: engine::EngineHandle,
+    mut out_rx: mpsc::UnboundedReceiver<Output>,
+) -> Result<()> {
     info!(address = %engine.address, "this bridge's address");
 
     let allowed: HashSet<String> = config.allowed_addresses().into_iter().collect();
@@ -517,7 +526,10 @@ pub async fn run(config: Config) -> Result<()> {
                     }
                 }
             }
-            Some(out) = out_rx.recv() => {
+            out = out_rx.recv() => {
+                // The engine thread owns the only sender. Without it no
+                // traffic can cross the mesh and the supervisor must restart us.
+                let out = out.context("the mesh engine stopped unexpectedly")?;
                 let now = Instant::now();
                 match out {
                     Output::Inbound { from, content } => {
@@ -602,6 +614,33 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn engine_exit_stops_the_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::parse(include_str!("../examples/relay.toml")).unwrap();
+        cfg.node.data_dir = dir.path().to_owned();
+        cfg.mesh.listen = None;
+        let policy = cfg.policy().unwrap();
+        let settings = EngineSettings {
+            app_label: cfg.node.app_label.clone(),
+            profile: cfg.node.name.clone(),
+            data_dir: cfg.node.data_dir.clone(),
+            store_key: [42; 32],
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let engine = engine::spawn(settings, tx).unwrap();
+        // Stop the engine independently, without signalling the bridge.
+        engine.commands.send(Command::Shutdown).unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with_engine(cfg, policy, engine, rx),
+        )
+        .await
+        .expect("the bridge kept running after its engine exited")
+        .unwrap_err();
+        assert!(error.to_string().contains("engine stopped unexpectedly"));
+    }
 
     #[test]
     fn reliable_ttl_includes_time_waiting_for_flush() {

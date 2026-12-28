@@ -7,6 +7,8 @@ All notable changes to op-mavlink are recorded here. Versions follow
 
 ### Fixed
 
+- Exit with an error if the mesh engine stops unexpectedly so that the
+  service manager can restart the bridge.
 - Count the time reliable frames spend in the outbound scheduler toward
   `command_ttl_ms`. Drop expired frames before sending them to the SDK.
 - Expire component routes independently. Other traffic from the same
