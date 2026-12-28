@@ -74,7 +74,8 @@ types, because those decode and re-encode.
    last `dedup_window_ms`, it is an echo (for example a router that sends
    everything back) and is dropped.
 3. **Learn.** The frame's system and component are recorded as living on
-   this endpoint.
+   this endpoint. Each component's route ages independently of other
+   traffic on the endpoint.
 4. **Route.** The target is read from the frame (`target_system`,
    `target_component`; 0 when the message has none).
    - Target 0 (broadcast): to every other local endpoint, and to every peer.
@@ -114,7 +115,7 @@ Every `flush_interval_ms` (50 ms), each peer's queue is polled:
    a receiver rejects a signed frame whose timestamp is not newer than the
    last one it accepted from that sender.
 
-Each batch becomes one SDK message, `opmav1:` plus base64 of a kind byte,
+Each batch becomes one SDK message, `opmav2:` plus base64 of a kind byte,
 three ordering counters and length-prefixed frames (the layout is in
 `src/wire.rs`). The counters are the sender's session id (one per run of
 the bridge, see "Restarts" below), a per-peer batch counter and a per-peer
@@ -126,8 +127,9 @@ ignores version 2, so upgrade every bridge of a deployment together.
 
 - **Reliable batch**: `send_message_with` at critical priority when it
   holds a command-family frame, high priority otherwise, with
-  `expires_at_ms = now + command_ttl_ms` (plus the peer's clock lead, see
-  "Clocks"). The SDK acknowledges and retries
+  `expires_at_ms = now + command_ttl_ms - queue_age_ms` plus the peer's
+  clock lead (see "Clocks"). The oldest frame sets the batch age. Frames
+  queued more than 50 ms apart go in separate batches. The SDK acknowledges and retries
   it, keeps it across a broken stream (store-and-forward), and drops it when
   it expires.
 - **Latest batch**: `send_message_with` with `ephemeral: true`, which the
@@ -317,8 +319,8 @@ A frame is dropped, and counted, when:
   320 bytes);
 - the peer's reliable queue holds `reliable_queue_frames` already: the
   oldest reliable frame is dropped (`reliable_overflow`);
-- a reliable frame is not delivered before `command_ttl_ms` (the SDK drops
-  it and reports `MessageFailed`);
+- a reliable frame reaches `command_ttl_ms` while waiting in the bridge
+  (`reliable_expired`) or expires in the SDK (`MessageFailed`);
 - it is a duplicate or an echo (`duplicates`, `echoes`);
 - it is latest-class and arrived out of order or from a sender's previous
   run (`stale`);

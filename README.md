@@ -334,8 +334,10 @@ Example files: [examples/drone.toml](examples/drone.toml),
 - **Telemetry is lossy by design.** A latest-class frame replaced by a newer
   value before it was sent is discarded, and telemetry toward a peer with no
   direct link is held for at most 3 s.
-- **Reliable frames expire.** A command not delivered within
-  `command_ttl_ms` (15 s) is dropped by the SDK rather than delivered late.
+- **Reliable frames expire.** The `command_ttl_ms` budget (15 s by default)
+  includes the outbound queue and SDK retries. The receiver can still
+  wait for earlier batches after SDK delivery. This limit cannot guarantee
+  when a vehicle will act on a command.
 - **Peers.** At most 16 peer streams per bridge (12 inbound, 4 from one IP).
 - **Local clients.** A `udp-server` endpoint sends to at most 32 client
   addresses, a `tcp-server` endpoint holds at most 16 clients.
@@ -363,7 +365,7 @@ Example files: [examples/drone.toml](examples/drone.toml),
   proved address that is not in `mesh.allow` or `mesh.peers` is refused
   before the SDK hears about it, and batches from senders outside the list
   are dropped. `mesh.allow_any_peer = true` turns this off and is meant for
-  lab use only.
+  lab use only. Explicit relays stay relay-only in this mode.
 - **What the SDK encrypts.** Every batch of MAVLink frames is sealed with
   MLS (RFC 9420) in a 1:1 session between the two bridges, so anyone on the
   network, and a relay in the middle, sees only ciphertext. The receiving

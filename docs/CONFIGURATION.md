@@ -48,7 +48,7 @@ bridges then accept its telemetry after a short wait instead of at once
 | `peers` | `[]` | Bridges to dial, as `[[mesh.peers]]` tables (below). |
 | `allow` | `[]` | Addresses (`off1...`) allowed to exchange MAVLink with this bridge, in addition to every `address` under `peers` that has `mavlink = true`. |
 | `relay_allow` | `[]` | Addresses allowed to hold a peer stream with this bridge so the SDK can forward through it, but not to exchange MAVLink with it. On a relay, list the bridges it relays between here. An address cannot be in both `allow` and `relay_allow`. |
-| `allow_any_peer` | `false` | Admit any device that proves an identity. For lab use only: anyone who can reach `listen` could then send commands to your vehicle. |
+| `allow_any_peer` | `false` | Admit any device that proves an identity. Explicit relay-only addresses still carry only relay traffic. For lab use only: anyone who can reach `listen` could then send commands to your vehicle. |
 | `max_streams` | `16` | Peer streams held at once. Inbound streams are also capped at 12 in total and 4 per remote IP. |
 
 ### `[[mesh.peers]]`
@@ -98,7 +98,7 @@ Frames read on one endpoint are also forwarded to the other local endpoints
 | `max_batch_bytes` | `2048` | Largest batch of frames in one SDK message. 280 to 65536. |
 | `default_rate_hz` | `2.0` | Rate for telemetry messages without their own entry in `[traffic.rates]`. |
 | `heartbeat_rate_hz` | `1.0` | Rate for HEARTBEAT. |
-| `command_ttl_ms` | `15000` | A reliable frame not delivered within this time is dropped instead of delivered late. Minimum 1000. |
+| `command_ttl_ms` | `15000` | Lifetime of a reliable frame starting when the bridge queues it for a peer. Waiting for the next flush or the peer clock consumes this time. Frames batched together share the earliest expiry, up to 50 ms earlier for newer frames. Minimum 1000. |
 | `telemetry_ttl_ms` | `3000` | Expiry of telemetry sent through acknowledged delivery (see below). Minimum 1000. |
 | `telemetry_max_age_ms` | `3000` | A telemetry value that waited this long in the bridge is discarded unsent. |
 | `telemetry_without_direct_link` | `"reliable"` | Toward a peer with no direct stream: `"reliable"` sends telemetry through the SDK's acknowledged delivery with `telemetry_ttl_ms` expiry and low priority (so the SDK can carry it over more than one hop); `"drop"` sends no telemetry to that peer. |

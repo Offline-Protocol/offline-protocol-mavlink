@@ -29,13 +29,19 @@ struct Seen {
     at: Instant,
 }
 
+#[derive(Debug)]
+struct LocalRoute {
+    system: Seen,
+    components: HashMap<u8, Seen>,
+}
+
 /// Routing tables.
 #[derive(Debug)]
 pub struct Router {
     route_ttl: Duration,
     local_forwarding: bool,
-    /// (sysid, compid) -> endpoint -> last seen
-    local: HashMap<u8, HashMap<u32, (Seen, Vec<u8>)>>,
+    /// sysid -> endpoint -> system and component sightings
+    local: HashMap<u8, HashMap<u32, LocalRoute>>,
     /// sysid -> peer -> last seen
     remote: HashMap<u8, HashMap<String, Seen>>,
 }
@@ -71,11 +77,12 @@ impl Router {
                     .entry(sysid)
                     .or_default()
                     .entry(*id)
-                    .or_insert_with(|| (Seen { at: now }, Vec::new()));
-                e.0.at = now;
-                if !e.1.contains(&compid) {
-                    e.1.push(compid);
-                }
+                    .or_insert_with(|| LocalRoute {
+                        system: Seen { at: now },
+                        components: HashMap::new(),
+                    });
+                e.system.at = now;
+                e.components.insert(compid, Seen { at: now });
             }
             Source::Peer(p) => {
                 self.remote
@@ -116,21 +123,24 @@ impl Router {
         let Some(m) = self.local.get(&sysid) else {
             return Vec::new();
         };
-        let fresh: Vec<(&u32, &(Seen, Vec<u8>))> =
-            m.iter().filter(|(_, (s, _))| self.fresh(s, now)).collect();
-        if compid != 0 {
-            let exact: Vec<u32> = fresh
-                .iter()
-                .filter(|(_, (_, comps))| comps.contains(&compid))
-                .map(|(id, _)| **id)
-                .collect();
-            if !exact.is_empty() {
-                return exact;
+        let mut systems = Vec::new();
+        let mut exact = Vec::new();
+        for (&id, route) in m {
+            if self.fresh(&route.system, now) {
+                systems.push(id);
+                if compid != 0
+                    && route
+                        .components
+                        .get(&compid)
+                        .is_some_and(|s| self.fresh(s, now))
+                {
+                    exact.push(id);
+                }
             }
         }
-        let mut v: Vec<u32> = fresh.iter().map(|(id, _)| **id).collect();
-        v.sort();
-        v
+        let mut homes = if exact.is_empty() { systems } else { exact };
+        homes.sort_unstable();
+        homes
     }
 
     fn remote_homes(&self, sysid: u8, now: Instant) -> Vec<String> {
@@ -395,6 +405,20 @@ mod tests {
         assert_eq!(t.endpoints, vec![6]);
         let t = r.route(&peer("off1g"), (1, 0), &[5, 6], now);
         assert_eq!(t.endpoints, vec![5, 6]);
+    }
+
+    #[test]
+    fn component_route_expires_independently_of_its_system() {
+        let mut r = Router::new(Duration::from_secs(60), true);
+        let start = Instant::now();
+        let now = start + Duration::from_secs(61);
+        r.learn(1, 100, &ep(5), start);
+        r.learn(1, 1, &ep(5), now);
+        r.learn(1, 100, &ep(6), now);
+        let target = r.route(&peer("station"), (1, 100), &[5, 6], now);
+        assert_eq!(target.endpoints, vec![6]);
+        let system = r.route(&peer("station"), (1, 0), &[5, 6], now);
+        assert_eq!(system.endpoints, vec![5, 6]);
     }
 
     #[test]

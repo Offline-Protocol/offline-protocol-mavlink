@@ -140,14 +140,14 @@ pub struct Admission {
     /// Addresses allowed to hold a stream (so the SDK can forward through
     /// them) but not to exchange MAVLink.
     pub relay: HashSet<String>,
-    /// Admit any proved address.
+    /// Admit any proved address except explicit relays.
     pub any: bool,
 }
 
 impl Admission {
     /// Whether `address` may exchange MAVLink with this bridge.
     pub fn admits(&self, address: &str) -> bool {
-        self.any || self.allow.contains(address)
+        !self.relay.contains(address) && (self.any || self.allow.contains(address))
     }
 
     /// Whether `address` may hold a peer stream with this bridge.
@@ -987,9 +987,11 @@ mod tests {
         assert!(!a.admits("off1r"));
         let any = Admission {
             allow: HashSet::new(),
-            relay: HashSet::new(),
+            relay: a.relay,
             any: true,
         };
         assert!(any.admits("off1y"));
+        assert!(any.admits_stream("off1r"));
+        assert!(!any.admits("off1r"));
     }
 }

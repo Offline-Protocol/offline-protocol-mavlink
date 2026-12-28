@@ -164,7 +164,9 @@ impl State {
         for d in dests {
             let peer = self.peer(&d, now);
             match class {
-                Class::Reliable => peer.queue.push_reliable(frame.bytes.clone(), critical),
+                Class::Reliable => peer
+                    .queue
+                    .push_reliable_at(frame.bytes.clone(), critical, now),
                 Class::Latest => {
                     if interval.is_some() && (peer.linked || nolink == NoLinkTelemetry::Reliable) {
                         peer.queue
@@ -300,11 +302,12 @@ impl State {
             // A stream that cannot keep up gets reliable frames only; see
             // crate::scheduler::backlog_hold_bytes.
             let room = (self.backlog)(address).room(self.backlog_hold);
-            for batch in peer.queue.poll_paced(now, &self.policy, room) {
+            let ttl = Duration::from_millis(self.command_ttl_ms);
+            for batch in peer.queue.poll_with_ttl(now, &self.policy, room, ttl) {
                 let mode = match batch.kind {
                     wire::Kind::Reliable => SendMode::Reliable {
                         critical: batch.critical,
-                        expires_at_ms: expires(self.command_ttl_ms),
+                        expires_at_ms: expires((ttl - batch.reliable_age).as_millis() as u64),
                     },
                     wire::Kind::Latest => {
                         if !peer.linked && fallback.is_none() {
@@ -357,6 +360,7 @@ impl State {
                 linked = p.linked,
                 reliable_queued = p.queue.reliable_len(),
                 reliable_overflow = s.reliable_overflow,
+                reliable_expired = s.reliable_expired,
                 latest_waiting = p.queue.latest_len(),
                 coalesced = s.coalesced,
                 expired = s.expired,
@@ -404,7 +408,7 @@ pub async fn run(config: Config) -> Result<()> {
         any: config.mesh.allow_any_peer,
     };
     if admission.any {
-        warn!("mesh.allow_any_peer is on: any device that reaches this bridge can exchange MAVLink with it");
+        warn!("mesh.allow_any_peer is on: any device except an explicit relay that reaches this bridge can exchange MAVLink with it");
     } else if allowed.is_empty() && relay.is_empty() {
         warn!("no peers are allowed (mesh.allow, mesh.relay_allow and mesh.peers[].address are empty): nothing will cross the mesh");
     } else if allowed.is_empty() {
@@ -598,6 +602,61 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reliable_ttl_includes_time_waiting_for_flush() {
+        use crate::frame::tests::{encode, heartbeat};
+        let mut state = State {
+            backlog: Box::new(|_| Backlog::default()),
+            backlog_hold: 4096,
+            policy: Policy::new(2.0, 1.0, true),
+            router: Router::new(ROUTE_TTL, false),
+            dedup: Dedup::new(Duration::from_secs(1)),
+            endpoints: BTreeMap::new(),
+            peers: HashMap::new(),
+            admission: Admission {
+                allow: HashSet::new(),
+                relay: HashSet::new(),
+                any: true,
+            },
+            limits: Limits {
+                bytes_per_sec: 4096,
+                max_batch_bytes: 512,
+                reliable_cap: 8,
+                max_age: Duration::from_secs(1),
+            },
+            nolink: NoLinkTelemetry::Drop,
+            command_ttl_ms: 1000,
+            telemetry_ttl_ms: 3000,
+            session: 1,
+            reorder_hold: Duration::from_secs(1),
+            counters: Counters::default(),
+            wall: WallWatch::default(),
+        };
+        state.policy.set_class(0, Class::Reliable);
+        let start = Instant::now();
+        state.peer("peer", start);
+        let frame = |seq| {
+            let bytes = encode(&heartbeat(), 1, 1, seq, mavlink::MavlinkVersion::V2);
+            parse_one(&bytes).unwrap()
+        };
+        state.on_local(1, frame(1), start);
+        state.on_local(1, frame(2), start + Duration::from_millis(750));
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.flush(start + Duration::from_secs(1), &tx);
+        let Command::Send {
+            content,
+            mode: SendMode::Reliable { expires_at_ms, .. },
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a reliable batch")
+        };
+        let (_, header, frames) = wire::decode(&content).unwrap();
+        assert_eq!(frames, vec![frame(2).bytes]);
+        assert_eq!(expires_at_ms - header.sent_ms as i64, 750);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn the_expiry_is_fixed_from_the_flush_clock_reading() {

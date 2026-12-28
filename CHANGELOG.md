@@ -3,6 +3,16 @@
 All notable changes to op-mavlink are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Count the time reliable frames spend in the outbound scheduler toward
+  `command_ttl_ms`. Drop expired frames before sending them to the SDK.
+- Expire component routes independently. Other traffic from the same
+  system could keep a component's previous endpoint in use after it moved.
+- Respect explicit relay-only addresses even with `allow_any_peer` enabled.
+
 ## [0.1.4] - 2026-12-28
 
 Documentation and test only; the bridge is the same as 0.1.3.
