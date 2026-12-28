@@ -48,6 +48,7 @@ shape() { # ns dev profile
   case "$3" in
     constrained) sudo ip netns exec "$1" tc qdisc replace dev "$2" root netem delay 50ms rate 64kbit loss 1% ;;
     lossy) sudo ip netns exec "$1" tc qdisc replace dev "$2" root netem delay 300ms 50ms loss 20% ;;
+    lossy10) sudo ip netns exec "$1" tc qdisc replace dev "$2" root netem delay 300ms 50ms loss 10% ;;
     # Slower than what ArduPilot's telemetry takes at the 4000 bytes/s budget.
     slow) sudo ip netns exec "$1" tc qdisc replace dev "$2" root netem delay 100ms rate 16kbit ;;
     clean) ;;
