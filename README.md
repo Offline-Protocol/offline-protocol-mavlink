@@ -520,7 +520,9 @@ Also in `chaos`:
 - **a 3-minute soak** (the long one is below).
 - **ArduPilot Copter SITL over impaired links**, with the checks above:
   20 % loss and 300 ms delay, then a 30 s outage (mission upload 24.0 s,
-  read back 18.3 s, every command after the outage acknowledged), and
+  read back 18.3 s; after the outage the link must be back within 30 s,
+  and the share of commands acknowledged is reported, not promised, as
+  for the 20 % loss chaos scenario), and
   16 kbit/s with 100 ms delay (upload 15.6 s, read back 15.1 s). On these
   links ArduCopter can cancel a mission upload when one TCP retransmission
   backoff outlasts its timeout, or disarm itself before a slow takeoff
