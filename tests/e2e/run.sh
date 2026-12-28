@@ -49,7 +49,7 @@ trap cleanup EXIT
 "$HERE/netns.sh" up "$PROFILE"
 
 BUDGET=16000
-if [ "$PROFILE" = "constrained" ] || [ "$PROFILE" = "lossy" ] || [ "$PROFILE" = "slow" ]; then BUDGET=4000; fi
+if [ "$PROFILE" = "constrained" ] || [ "$PROFILE" = "lossy" ] || [ "$PROFILE" = "lossy10" ] || [ "$PROFILE" = "slow" ]; then BUDGET=4000; fi
 
 write_config() { # name data endpoint-block mesh-block
   cat > "$WORK/$1.toml" <<CFG

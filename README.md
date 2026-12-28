@@ -518,15 +518,23 @@ Also in `chaos`:
   ground station commanding both vehicles; every STATUSTEXT and command
   from and to each vehicle arrives once and in order.
 - **a 3-minute soak** (the long one is below).
-- **ArduPilot Copter SITL over impaired links**, with the checks above:
-  20 % loss and 300 ms delay, then a 30 s outage (mission upload 24.0 s,
-  read back 18.3 s; after the outage the link must be back within 30 s,
-  and the share of commands acknowledged is reported, not promised, as
-  for the 20 % loss chaos scenario), and
-  16 kbit/s with 100 ms delay (upload 15.6 s, read back 15.1 s). On these
-  links ArduCopter can cancel a mission upload when one TCP retransmission
-  backoff outlasts its timeout, or disarm itself before a slow takeoff
-  command arrives; the check then uploads or arms again, as an operator
+- **ArduPilot Copter SITL over impaired links**, with the checks above
+  (mission upload and readback, mode, arm, takeoff, land), then a 30 s
+  outage after which the link must be back within 30 s:
+  - 10 % loss and 300 ms delay, required: 8 of 8 runs passed, every
+    command after the outage acknowledged, link back in 6 to 10 s.
+  - 20 % loss and 300 ms delay, run every time but reported only: 11 of
+    12 runs passed (in the 8 measured together, every command after the
+    outage acknowledged, link back in 6 to 17 s). The failure was ArduPilot
+    cancelling the mission transfer three times running while a stream
+    stalled.
+  - 16 kbit/s with 100 ms delay, required (upload 15.6 s, read back
+    15.1 s).
+
+  On these links ArduCopter can cancel a mission upload when one TCP
+  retransmission backoff outlasts its timeout, or disarm itself before a
+  slow takeoff command arrives, and requests for telemetry can expire on
+  the way; the check then uploads, arms or asks again, as an operator
   would, at most three times each, and reports how often it did.
 
 Workflow `soak` (`.github/workflows/soak.yml`, on demand and weekly) runs
