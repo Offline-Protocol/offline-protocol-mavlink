@@ -118,10 +118,18 @@ class Check:
         seen = {}
         want = {"ATTITUDE", "SYS_STATUS", "GLOBAL_POSITION_INT", "GPS_RAW_INT"}
         end = time.time() + 60
+        asked = time.time()
         while time.time() < end and not want.issubset(seen):
             msg = self.recv(list(want), 2)
             if msg:
                 seen[msg.get_type()] = seen.get(msg.get_type(), 0) + 1
+            elif not seen and time.time() - asked >= 10:
+                # The requests can expire on the way if a stream stalls on
+                # the lossy link (seen in CI: nothing for 60 s). Ground
+                # stations ask again until telemetry flows; so does this.
+                self.m.mav.request_data_stream_send(1, 0, M.MAV_DATA_STREAM_ALL, 4, 1)
+                self.results["stream_requests_repeated"] = self.results.get("stream_requests_repeated", 0) + 1
+                asked = time.time()
         if not want.issubset(seen):
             self.fail("telemetry missing: %s" % sorted(want - set(seen)))
         log("telemetry arrived: %s" % sorted(seen))
