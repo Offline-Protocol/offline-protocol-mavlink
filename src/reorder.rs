@@ -626,6 +626,26 @@ mod tests {
     }
 
     #[test]
+    fn constrained_relay_waits_for_ack_before_resuming_telemetry() {
+        let mut p = Pair::new();
+        p.rx = Reorder::new(Duration::from_secs(5));
+        let first = p.tx.stamp(Kind::Latest);
+        let ack = p.tx.stamp(Kind::Reliable);
+        let early = p.tx.stamp(Kind::Latest);
+        let later = p.tx.stamp(Kind::Latest);
+        let after = p.tx.stamp(Kind::Latest);
+        let t = p.t0 + Duration::from_secs(3);
+        assert_eq!(tags(p.rx.accept(Kind::Latest, first, f(0), p.t0)), vec![0]);
+        assert!(p.rx.accept(Kind::Latest, early, f(2), p.t0).is_empty());
+        assert!(p.rx.tick(t).is_empty());
+        assert!(p.rx.accept(Kind::Latest, later, f(3), t).is_empty());
+        assert_eq!(tags(p.rx.accept(Kind::Reliable, ack, f(1), t)), vec![1]);
+        assert_eq!(tags(p.rx.accept(Kind::Latest, after, f(4), t)), vec![4]);
+        assert_eq!(p.rx.stats.skipped, 0);
+        assert_eq!(p.rx.stats.late, 0);
+    }
+
+    #[test]
     fn old_telemetry_after_newer_traffic_is_dropped() {
         let mut p = Pair::new();
         let att = p.tx.stamp(Kind::Latest);

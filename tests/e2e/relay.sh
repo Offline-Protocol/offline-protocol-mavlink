@@ -28,7 +28,14 @@ trap cleanup EXIT
 "$HERE/netns.sh" down
 "$HERE/netns.sh" up3 "$PROFILE"
 
-BUDGET=16000; [ "$PROFILE" = "constrained" ] && BUDGET=4000
+BUDGET=16000
+ORDERING=""
+if [ "$PROFILE" = "constrained" ]; then
+  BUDGET=4000
+  # Across two lossy hops an ACK can trail newer telemetry by over 2 s.
+  # Keep it in order for the full 5 s that fake_pair.py waits for it.
+  ORDERING="reorder_hold_ms = 5000"
+fi
 cfg() { # name mesh-block [endpoint-port]
   local ep=""
   if [ -n "${3:-}" ]; then ep="[[endpoint]]
@@ -47,6 +54,7 @@ $ep
 [traffic]
 max_bytes_per_sec = $BUDGET
 stats_interval_s = 10
+$ORDERING
 CFG
 }
 for n in air relay ground; do cfg "$n" "[mesh]" 1; done

@@ -265,7 +265,10 @@ flowchart LR
    go ahead of telemetry and use SDK acknowledgments and retries. The
    receiving bridge suppresses duplicate batches and waits up to
    `reorder_hold_ms` (2 s by default) for a missing batch. A batch that
-   arrives after that wait can be delivered out of order. Telemetry is **latest value
+   arrives after that wait can be delivered out of order. With signed
+   MAVLink, endpoints can reject a late acknowledgment if newer telemetry
+   has already arrived. On a lossy relay path, size `reorder_hold_ms` for
+   the expected delay. Longer waits also delay recovery from a lost batch. Telemetry is **latest value
    only**: the bridge keeps the newest frame of each message per vehicle
    and sends it at a configured rate (2 Hz by default, HEARTBEAT at 1 Hz).
    Manual control streams and bulk transfers are **dropped**.
@@ -480,7 +483,9 @@ on `main`:
   (`relay_allow`, no endpoint; `mavlink = false` on the ends), and the run
   checks that the relay's `mesh_in` stays 0 and that neither end keeps
   peer stats (sends MAVLink) for it. The same pymavlink checks as above run
-  end to end, MAVLink 2 signing included, in both directions.
+  end to end, MAVLink 2 signing included, in both directions. The clean link
+  uses the default 2 s ordering window. The constrained link uses 5 s to
+  match the acknowledgment deadline across two lossy hops.
 - **e2e bridge restarts**: two bridges in namespaces, a pymavlink vehicle
   sending a numbered STATUSTEXT every second, and a ground station sending
   a COMMAND_LONG every 3 s. The vehicle bridge restarts with its clock two
