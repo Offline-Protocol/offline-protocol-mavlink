@@ -5,22 +5,41 @@ All notable changes to op-mavlink are recorded here. Versions follow
 
 ## [Unreleased]
 
-### Changed
+## [0.1.5] - 2026-12-29
 
-- Identify first-party source files with the AGPL-3.0-only SPDX header.
-- Clarify the scope of support and trade restrictions in the README and issue templates.
+Fixes for relay-only peers, command expiry and engine failure. Nothing on
+the wire changed; 0.1.5 and 0.1.4 bridges work together.
 
 ### Fixed
 
-- Disable shell tracing when verifying ARM packages so installer-generated store keys stay out of CI logs.
-
+- Respect explicit relay-only addresses even with `allow_any_peer` enabled.
+  Before, such a peer could also be treated as a full MAVLink peer.
+- Count the time reliable frames spend in the outbound scheduler toward
+  `command_ttl_ms`. Drop expired frames before sending them to the SDK, so
+  a command that waited too long locally is not delivered late.
 - Exit with an error if the mesh engine stops unexpectedly so that the
   service manager can restart the bridge.
-- Count the time reliable frames spend in the outbound scheduler toward
-  `command_ttl_ms`. Drop expired frames before sending them to the SDK.
 - Expire component routes independently. Other traffic from the same
   system could keep a component's previous endpoint in use after it moved.
-- Respect explicit relay-only addresses even with `allow_any_peer` enabled.
+- Disable shell tracing when verifying ARM packages so installer-generated
+  store keys stay out of CI logs.
+- Correct the message names in the comments for logging message IDs 266
+  (LOGGING_DATA) and 267 (LOGGING_DATA_ACKED). The default drop list is
+  unchanged.
+
+### Changed
+
+- Published to crates.io as `offline-protocol-mavlink`
+  (`cargo install offline-protocol-mavlink --locked`), from this release's
+  tag by the `publish-crates` workflow. 0.1.4 is also on crates.io.
+- README: with signed MAVLink on a lossy relay path, size
+  `reorder_hold_ms` for the expected delay, since an endpoint can reject a
+  late acknowledgment once newer telemetry has arrived. The constrained
+  relay CI scenario uses a 5 s ordering window to match the acknowledgment
+  deadline across two lossy hops.
+- Identify first-party source files with the AGPL-3.0-only SPDX header.
+- Clarify the scope of support and trade restrictions in the README and
+  issue templates.
 
 ## [0.1.4] - 2026-12-28
 

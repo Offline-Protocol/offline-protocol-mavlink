@@ -1,18 +1,18 @@
 # Release checklist (internal)
 
-op-mavlink is released only as tags and GitHub Releases inside this private
-repository. Public distribution waits for the steps below. Do not publish to
-crates.io, a package repository, a container registry or the Offline
-Protocol website, CLI registry or docs until every item in "Before public
-distribution" is done.
+op-mavlink is public: tags and GitHub Releases in this repository, and the
+crate `offline-protocol-mavlink` on crates.io. The legal review (export
+control notifications, licensing, trademark use), founder approval and the
+first public release were completed in December 2026. This file is not
+shipped in the release archives or Debian packages.
 
-## Every release (private)
+## Every release
 
 1. `main` is green in the `ci` workflow, on the commit to be tagged.
-2. `CHANGELOG.md` has a section for the version, and `Cargo.toml` carries
-   the same version.
-3. Check the README release and SDK badges, download links and package
-   examples against this release. Confirm that "What is tested" and
+2. `CHANGELOG.md` has a section for the version, and `Cargo.toml` and
+   `Cargo.lock` carry the same version.
+3. Check the README release badge, download links, `cargo install` line and
+   package examples against this release. Confirm that "What is tested" and
    "Not yet tested" match what CI runs today.
 4. Tag `vX.Y.Z` on `main` and push the tag. The `release` workflow builds
    the x86_64, arm64 and armv7 tarballs and Debian packages, checks that
@@ -20,35 +20,21 @@ distribution" is done.
    service, installs the arm64 and armhf packages in emulated Debian
    containers, then creates the GitHub Release with notes from the
    changelog and a `SHA256SUMS` file.
-5. Download one artifact from the release and check its checksum.
+5. Download one artifact from the release, without signing in, and check
+   its checksum.
+6. Publish to crates.io: run the `publish-crates` workflow with the tag
+   (`gh workflow run publish-crates.yml -f tag=vX.Y.Z`). It needs
+   `CARGO_REGISTRY_TOKEN` in the `crates-io` environment; the token
+   expires, so check it before the release. Then check
+   `cargo install offline-protocol-mavlink --version X.Y.Z --locked`.
+7. Update the version wherever it is published: the Offline Protocol CLI
+   registry (`crates/offline-registry/registry/packages/offline-protocol-mavlink.json`
+   and its tests), the docs page `integrations/mavlink`, and the website
+   (`public/llms.txt`, the developers page and the Learning Center).
+8. Announce only what the README lists under "What is tested".
 
-## Before public distribution
+## Not yet set up
 
-1. **Legal review**, including:
-   - Export control. MAVLink bridging for unmanned aircraft, combined with
-     end-to-end encryption, may fall under export control regimes (for
-     example the US EAR, including encryption items and items for unmanned
-     aircraft, and EU dual-use rules). Counsel decides the classification,
-     whether a notification or license is needed, and any destinations or
-     parties that must be excluded, before anything is downloadable by the
-     public. See also the SDK's `EXPORT.md`.
-   - Licensing: AGPL-3.0-only notices, third-party notices for every bundled
-     crate (generate with `cargo about` or `cargo deny`), and the
-     commercial-license wording.
-   - Trademark use of "MAVLink", "ArduPilot", "PX4", "QGroundControl" and
-     "Mission Planner" in the docs.
-2. **Founder approval** of the release, the README and the integration
-   guide wording.
-3. **Security review** of the allow-list defaults, the systemd hardening and
-   the network exposure described in the README.
-4. **Registry publishing steps** (only after 1 to 3):
-   - Make the repository public, or mirror it to a public repository.
-   - crates.io: set `publish = true` in `Cargo.toml`, check the package with
-     `cargo package --list`, and publish with `cargo publish` from a clean
-     checkout of the tag.
-   - Debian packages: publish to the chosen apt repository, signed with the
-     release key.
-   - Container image, if wanted: build from the release binary and push to
-     the chosen registry with provenance.
-   - Add the bridge to the Offline Protocol CLI registry and docs.
-5. Announce only what the README lists under "What is tested".
+- An apt repository for the Debian packages (they are attached to each
+  GitHub Release).
+- A container image.
