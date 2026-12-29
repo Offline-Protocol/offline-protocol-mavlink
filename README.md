@@ -10,7 +10,7 @@
 > Exchange MAVLink telemetry and commands between vehicle and ground networks over a bandwidth-limited IP link.
 
 [![CI](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml?query=branch%3Amain)
-[![release v0.1.4](https://img.shields.io/badge/release-v0.1.4-orange.svg?logo=github)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4)
+[![release v0.1.5](https://img.shields.io/badge/release-v0.1.5-orange.svg?logo=github)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5)
 [![crates.io offline-protocol-mavlink](https://img.shields.io/crates/v/offline-protocol-mavlink.svg?logo=rust&label=crates.io)](https://crates.io/crates/offline-protocol-mavlink)
 [![Rust SDK v0.36.0](https://img.shields.io/badge/Rust%20SDK-v0.36.0-orange.svg?logo=rust)](https://crates.io/crates/offline-protocol/0.36.0)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only%20or%20Commercial-blue.svg)](#license)
@@ -48,9 +48,9 @@ Measure acknowledgment times and expired messages at the expected packet loss an
 
 | Platform | Package | Install |
 |---|---|---|
-| Linux x86_64, arm64 or armv7 | [Release archive](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4) | Unpack the tarball and add its directory to `PATH` as in the [quick start](#quick-start). |
-| Debian or Ubuntu on amd64, arm64 or armhf | [Debian package](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4) | For arm64, run `sudo apt install ./op-mavlink_0.1.4-1_arm64.deb` after downloading it. |
-| macOS or Linux | [crates.io](https://crates.io/crates/offline-protocol-mavlink) | With Rust 1.89 or newer, run `cargo install offline-protocol-mavlink --version 0.1.4 --locked` (installs `op-mavlink`). To build a checkout instead, see [building the bridge](#building-the-bridge). |
+| Linux x86_64, arm64 or armv7 | [Release archive](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5) | Unpack the tarball and add its directory to `PATH` as in the [quick start](#quick-start). |
+| Debian or Ubuntu on amd64, arm64 or armhf | [Debian package](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5) | For arm64, run `sudo apt install ./op-mavlink_0.1.5-1_arm64.deb` after downloading it. |
+| macOS or Linux | [crates.io](https://crates.io/crates/offline-protocol-mavlink) | With Rust 1.89 or newer, run `cargo install offline-protocol-mavlink --version 0.1.5 --locked` (installs `op-mavlink`). To build a checkout instead, see [building the bridge](#building-the-bridge). |
 
 The release archives include the binary, systemd unit, examples, documentation and quick start scripts.
 The Debian package installs `/usr/bin/op-mavlink`, creates the `op-mavlink` user in `dialout` and writes
@@ -63,13 +63,13 @@ The `op-mavlink.service` unit stays inactive until you start it. Check downloads
 
 ### 1. Get the bridge
 
-The [release](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.4) includes Linux archives for x86_64, arm64 and armv7.
+The [release](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5) includes Linux archives for x86_64, arm64 and armv7.
 For Linux x86_64, download and unpack the archive, which includes the bridge and test scripts.
 
 ```bash
-curl -LO https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/download/v0.1.4/op-mavlink-0.1.4-linux-x86_64.tar.gz
-tar xzf op-mavlink-0.1.4-linux-x86_64.tar.gz
-cd op-mavlink-0.1.4-linux-x86_64
+curl -LO https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/download/v0.1.5/op-mavlink-0.1.5-linux-x86_64.tar.gz
+tar xzf op-mavlink-0.1.5-linux-x86_64.tar.gz
+cd op-mavlink-0.1.5-linux-x86_64
 export PATH="$PWD:$PATH"
 ```
 

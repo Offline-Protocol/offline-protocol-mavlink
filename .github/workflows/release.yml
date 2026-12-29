@@ -1,8 +1,8 @@
 name: release
 
 # Builds the release binaries and Debian packages. On a v* tag it also
-# creates the GitHub Release in this repository and attaches them. Nothing
-# is published to any public registry.
+# creates the GitHub Release in this repository and attaches them.
+# Publishing to crates.io is a separate, manual step: publish-crates.yml.
 
 on:
   push:
