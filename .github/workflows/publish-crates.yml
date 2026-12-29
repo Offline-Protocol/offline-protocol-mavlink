@@ -1,0 +1,66 @@
+# Publish a tagged release to crates.io as offline-protocol-mavlink.
+#
+# Builds the crate from the tag, so crates.io carries the same source as the
+# GitHub release. Tags cut before publishing was enabled still say
+# `publish = false`; for those the step below drops that line and adds the
+# crates.io keywords and categories, and nothing else, before publishing.
+#
+# Credentials: CARGO_REGISTRY_TOKEN, a crates.io API token stored only in the
+# `crates-io` environment of this repository.
+name: Publish to crates.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (for example v0.1.4)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - name: Check the tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::tag must look like v0.1.4"; exit 1;; esac
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the version matches the tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          test "v$version" = "$TAG" || { echo "::error::Cargo.toml says $version, tag is $TAG"; exit 1; }
+      - name: Enable publishing on tags cut before it was enabled
+        run: |
+          if grep -q '^publish = false$' Cargo.toml; then
+            python3 - <<'PY'
+          p = "Cargo.toml"
+          s = open(p).read()
+          s = s.replace("publish = false\n",
+              'keywords = ["mavlink", "drone", "ardupilot", "px4", "ground-station"]\n'
+              'categories = ["aerospace::drones", "aerospace::protocols", "network-programming", "command-line-utilities"]\n', 1)
+          open(p, "w").write(s)
+          PY
+            git diff --stat
+          fi
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN" || { echo "::error::CARGO_REGISTRY_TOKEN is not set in the crates-io environment"; exit 1; }
+          cargo publish --locked --allow-dirty
+      - name: Add the maintainers team as an owner
+        continue-on-error: true
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo owner --add github:offline-protocol:maintainers offline-protocol-mavlink
