@@ -6,7 +6,8 @@ rust-version = "1.89"
 license = "AGPL-3.0-only"
 description = "Carry MAVLink between drones and ground stations over the Offline Protocol mesh"
 repository = "https://github.com/Offline-Protocol/offline-protocol-mavlink"
-publish = false
+keywords = ["mavlink", "drone", "ardupilot", "px4", "ground-station"]
+categories = ["aerospace::drones", "aerospace::protocols", "network-programming", "command-line-utilities"]
 default-run = "op-mavlink"
 
 [[bin]]
