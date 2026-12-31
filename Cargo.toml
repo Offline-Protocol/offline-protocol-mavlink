@@ -1,6 +1,6 @@
 [package]
 name = "offline-protocol-mavlink"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
@@ -72,7 +72,6 @@ assets = [
   ["docs/ARCHITECTURE.md", "usr/share/doc/op-mavlink/", "644"],
   ["docs/CONFIGURATION.md", "usr/share/doc/op-mavlink/", "644"],
   ["docs/INTEGRATION.md", "usr/share/doc/op-mavlink/", "644"],
-  ["docs/SDK-ASKS.md", "usr/share/doc/op-mavlink/", "644"],
   ["docs/TROUBLESHOOTING.md", "usr/share/doc/op-mavlink/", "644"],
   ["CHANGELOG.md", "usr/share/doc/op-mavlink/", "644"],
   ["examples/*.toml", "usr/share/doc/op-mavlink/examples/", "644"],

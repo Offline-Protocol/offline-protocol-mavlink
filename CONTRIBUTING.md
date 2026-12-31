@@ -2,7 +2,7 @@
 
 Thank you for helping. This repository is a bridge between MAVLink and the
 Offline Protocol SDK; changes to the SDK itself belong in the SDK
-repository, and requests for it go in [docs/SDK-ASKS.md](docs/SDK-ASKS.md).
+repository.
 
 ## Before you open a pull request
 
@@ -45,9 +45,8 @@ PYTHON=.venv/bin/python tests/e2e/restart.sh target/debug/op-mavlink   # needs f
 - Frames are forwarded as received. Do not decode and re-encode on the
   forwarding path.
 - Never strip, add or change a MAVLink 2 signature.
-- Every capability the README claims must be exercised by a CI test, or be
-  listed under "Not yet tested". If you add a feature, add its test and
-  update "What is tested".
+- Every capability the README claims must be exercised by a CI test. If you
+  add a feature, add its test and update "What is tested".
 - New configuration options need a default, validation, a line in
   [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and a parse test.
 - Keep the binary free of outbound internet connections.
