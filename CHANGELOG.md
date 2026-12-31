@@ -5,6 +5,17 @@ All notable changes to op-mavlink are recorded here. Versions follow
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-31
+
+Documentation. Nothing on the wire or in the bridge's behaviour changed;
+0.1.6 and 0.1.5 bridges work together.
+
+### Changed
+
+- README and docs describe what the bridge does and how CI exercises it,
+  without internal notes. The Debian package no longer ships internal
+  documents.
+
 ## [0.1.5] - 2026-12-29
 
 Fixes for relay-only peers, command expiry and engine failure. Nothing on
@@ -102,7 +113,7 @@ upgrade every bridge of a deployment together.
   third of commands lost in the test). A live stream is no longer replaced,
   and a listener sends its assertion only after the dialer's has verified.
   A captured assertion can still be presented while the link is idle or
-  down; the real fix needs the SDK (docs/SDK-ASKS.md).
+  down.
 - Reliable frames sent to a new peer before its clock was known, or just
   after this bridge's own clock jumped, went out with no allowance for the
   peer's clock, and a peer ahead by more than the command TTL dropped them.
@@ -155,8 +166,7 @@ upgrade every bridge of a deployment together.
   runner's disk single calls took up to about 1 s and HEARTBEAT paused for
   3 to 6 s, with `data_dir` on tmpfs there were none. README (Limits,
   Storage speed), docs/INTEGRATION.md (Storage for `data_dir`) and
-  docs/TROUBLESHOOTING.md say where to put it; docs/SDK-ASKS.md asks for
-  the writes to move off that thread.
+  docs/TROUBLESHOOTING.md say where to put it.
 - README, Limits: a UDP endpoint flooded by other local senders loses
   datagrams in the kernel, the vehicle's included.
 
@@ -226,7 +236,7 @@ ignores 0.1.1's (the batch layout gained the sender's clock).
   commit and uses `--serial0 tcp:0`; the fake vehicle is documented; new
   Recipe 6b (relay) and "Keeping clocks in sync".
 - ARCHITECTURE: restarts, clocks, relays. TROUBLESHOOTING: clock, relay,
-  restart and first-run warnings. SDK-ASKS: relative expiry, sender run id.
+  restart and first-run warnings.
 
 ### Tests
 

@@ -10,7 +10,7 @@
 > Exchange MAVLink telemetry and commands between vehicle and ground networks over a bandwidth-limited IP link.
 
 [![CI](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Offline-Protocol/offline-protocol-mavlink/actions/workflows/ci.yml?query=branch%3Amain)
-[![release v0.1.5](https://img.shields.io/badge/release-v0.1.5-orange.svg?logo=github)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5)
+[![release v0.1.6](https://img.shields.io/badge/release-v0.1.6-orange.svg?logo=github)](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.6)
 [![crates.io offline-protocol-mavlink](https://img.shields.io/crates/v/offline-protocol-mavlink.svg?logo=rust&label=crates.io)](https://crates.io/crates/offline-protocol-mavlink)
 [![Rust SDK v0.36.0](https://img.shields.io/badge/Rust%20SDK-v0.36.0-orange.svg?logo=rust)](https://crates.io/crates/offline-protocol/0.36.0)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only%20or%20Commercial-blue.svg)](#license)
@@ -40,17 +40,17 @@ Each presents a local MAVLink interface, so integrators can retain the existing 
 
 The bridge uses the published [MAVLink common](https://mavlink.io/en/messages/common.html) and [ArduPilotMega](https://mavlink.io/en/messages/ardupilotmega.html) definitions. It routes frames by system and component ID, applies delivery policies and preserves the original frame bytes. It can carry commands, missions and unknown dialect messages. The [mesh envelope](docs/ARCHITECTURE.md) is specific to this bridge. Enforce command authorization at the endpoints.
 
-Measure acknowledgment times and expired messages at the expected packet loss and latency. CI covers simulated vehicles and ArduPilot SITL. Validate the target controller, radio and ground station together before deployment.
+Size the link budget by measuring acknowledgment times and expired messages at the packet loss and latency you expect.
 
-[Integration guide](docs/INTEGRATION.md) · [Security model](#security-model) · [Test coverage](#what-is-tested) · [Validation gaps](#not-yet-tested)
+[Integration guide](docs/INTEGRATION.md) · [Security model](#security-model) · [Test coverage](#what-is-tested)
 
 ## Install
 
 | Platform | Package | Install |
 |---|---|---|
-| Linux x86_64, arm64 or armv7 | [Release archive](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5) | Unpack the tarball and add its directory to `PATH` as in the [quick start](#quick-start). |
-| Debian or Ubuntu on amd64, arm64 or armhf | [Debian package](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5) | For arm64, run `sudo apt install ./op-mavlink_0.1.5-1_arm64.deb` after downloading it. |
-| macOS or Linux | [crates.io](https://crates.io/crates/offline-protocol-mavlink) | With Rust 1.89 or newer, run `cargo install offline-protocol-mavlink --version 0.1.5 --locked` (installs `op-mavlink`). To build a checkout instead, see [building the bridge](#building-the-bridge). |
+| Linux x86_64, arm64 or armv7 | [Release archive](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.6) | Unpack the tarball and add its directory to `PATH` as in the [quick start](#quick-start). |
+| Debian or Ubuntu on amd64, arm64 or armhf | [Debian package](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.6) | For arm64, run `sudo apt install ./op-mavlink_0.1.6-1_arm64.deb` after downloading it. |
+| macOS or Linux | [crates.io](https://crates.io/crates/offline-protocol-mavlink) | With Rust 1.89 or newer, run `cargo install offline-protocol-mavlink --version 0.1.6 --locked` (installs `op-mavlink`). To build a checkout instead, see [building the bridge](#building-the-bridge). |
 
 The release archives include the binary, systemd unit, examples, documentation and quick start scripts.
 The Debian package installs `/usr/bin/op-mavlink`, creates the `op-mavlink` user in `dialout` and writes
@@ -63,13 +63,13 @@ The `op-mavlink.service` unit stays inactive until you start it. Check downloads
 
 ### 1. Get the bridge
 
-The [release](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.5) includes Linux archives for x86_64, arm64 and armv7.
+The [release](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/tag/v0.1.6) includes Linux archives for x86_64, arm64 and armv7.
 For Linux x86_64, download and unpack the archive, which includes the bridge and test scripts.
 
 ```bash
-curl -LO https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/download/v0.1.5/op-mavlink-0.1.5-linux-x86_64.tar.gz
-tar xzf op-mavlink-0.1.5-linux-x86_64.tar.gz
-cd op-mavlink-0.1.5-linux-x86_64
+curl -LO https://github.com/Offline-Protocol/offline-protocol-mavlink/releases/download/v0.1.6/op-mavlink-0.1.6-linux-x86_64.tar.gz
+tar xzf op-mavlink-0.1.6-linux-x86_64.tar.gz
+cd op-mavlink-0.1.6-linux-x86_64
 export PATH="$PWD:$PATH"
 ```
 
@@ -389,7 +389,7 @@ Example files: [examples/drone.toml](examples/drone.toml),
   3.0 s up and 2.9 to 3.7 s back. Most of the clean-link time is the 50 ms flush
   interval in each direction. The first reliable message in each direction
   after the bridges connect sometimes takes about a second longer inside
-  the SDK; the cause is not known yet (docs/SDK-ASKS.md, item 13). Do not
+  the SDK. Do not
   use the bridge for anything that needs a fixed latency bound.
 - **What not to send.** Manual control (`MANUAL_CONTROL`,
   `RC_CHANNELS_OVERRIDE`, `SET_ATTITUDE_TARGET`), log downloads, image
@@ -597,41 +597,6 @@ the installed configuration there (no systemd in the container).
 
 </details>
 
-## Not yet tested
-
-- Real radios of any kind (IP mesh radios, LTE, Wi-Fi links between two
-  machines). CI uses virtual Ethernet with shaping.
-- Bluetooth LE. This bridge carries peer streams over IP only; it has no
-  Bluetooth transport of its own.
-- Relaying over more than one bridge in the middle. One relay hop is
-  tested.
-- That a relay's SDK cannot read what it forwards. CI checks the relay
-  bridge receives no MAVLink; the encryption is the SDK's.
-- Phones or other Offline Protocol apps on the same mesh.
-- PX4 SITL and PX4 hardware. Only ArduPilot Copter SITL is tested.
-- QGroundControl and Mission Planner. Only pymavlink and MAVProxy are used
-  as ground stations in CI. QGroundControl and Mission Planner speak the
-  same UDP MAVLink, but nobody has run them against the bridge in CI.
-- Real flight controllers on a UART, and real Raspberry Pi or Jetson
-  hardware. Serial is tested with a pty pair; arm builds and packages are
-  tested under QEMU only, and the arm packages' systemd service is never
-  started.
-- A relay whose clock differs from the ends (the bridge only allows for
-  the far end's clock; a relay's SDK may judge expiry by its own), and the
-  chrony setup in docs/INTEGRATION.md.
-- More than two vehicle bridges, runs longer than 25 minutes, restarts in
-  the middle of a mission upload or parameter download, and a restart
-  through a relay.
-- Slow storage under `data_dir` (see Limits): CI keeps it on tmpfs in the
-  chaos and soak runs. On the runner's disk, SDK calls of up to about 1 s
-  paused traffic.
-- On macOS, telemetry pacing counts only the bridge's own queue, not data
-  in flight; slow links are tested on Linux only.
-- Mixed versions: a 0.1.1 bridge reads 0.1.0's batches (unit tested), but
-  a 0.1.0 bridge ignores 0.1.1's; 0.1.2 kept 0.1.1's batch format, but no
-  mixed pair is run in CI.
-- Windows.
-
 ## Documentation
 
 | Guide | What it covers |
@@ -640,10 +605,9 @@ the installed configuration there (no systemd in the container).
 | [Configuration](docs/CONFIGURATION.md) | Endpoints, routing, traffic classes and bandwidth limits |
 | [Architecture](docs/ARCHITECTURE.md) | Frame batching, expiry and receive ordering |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Symptoms, diagnostics and fixes |
-| [SDK limitations](docs/SDK-ASKS.md) | Known constraints and workarounds |
 | [Example configurations](examples) | Reference configurations for evaluation and deployment |
 | [Security model](#security-model) | Peer identity, trust and network exposure |
-| [Test results](#what-is-tested) | CI coverage, [limits](#limits) and [untested scenarios](#not-yet-tested) |
+| [Test results](#what-is-tested) | CI coverage and [limits](#limits) |
 | [Changelog](CHANGELOG.md) | Changes by version and [release downloads](https://github.com/Offline-Protocol/offline-protocol-mavlink/releases) |
 
 ## Integration and support

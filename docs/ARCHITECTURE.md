@@ -53,7 +53,7 @@ framing chapter (`docs/spec/stream-framing.md` in the SDK): a big-endian
 frame in each direction, verified with the SDK's own `PeerStreamReader`
 and `verify_identity_assertion`. TCP runs over anything that carries IP:
 Wi-Fi, Ethernet, IP mesh radios, private LTE, a VPN. Bluetooth LE is not
-available to a Rust host on Linux today (see [SDK-ASKS.md](SDK-ASKS.md)).
+available to a Rust host on Linux today.
 
 **Raw bytes, never re-encoded.** Frames cross the mesh exactly as they were
 read. That keeps MAVLink 2 signatures valid, keeps extension fields and

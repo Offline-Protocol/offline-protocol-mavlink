@@ -59,8 +59,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/op-mavlink" "dist/$name/"
           cp README.md LICENSE CHANGELOG.md "dist/$name/"
           cp -r docs examples "dist/$name/"
-          # Internal: not shipped.
-          rm "dist/$name/docs/RELEASE-CHECKLIST.md"
           # The test scripts the quickstart uses (fake vehicle, SITL check).
           mkdir -p "dist/$name/tests/e2e"
           cp tests/e2e/fake_pair.py tests/e2e/sitl_check.py tests/e2e/quickstart.sh "dist/$name/tests/e2e/"
@@ -74,7 +72,7 @@ jobs:
           set -euo pipefail
           tar -tzf dist/*.tar.gz | tee tar.txt
           dpkg-deb -c dist/*.deb | tee deb.txt
-          if grep -q RELEASE-CHECKLIST tar.txt deb.txt; then echo "internal checklist shipped"; exit 1; fi
+          if grep -qE "RELEASE-CHECKLIST|SDK-ASKS" tar.txt deb.txt; then echo "internal document shipped"; exit 1; fi
           grep -q "tests/e2e/fake_pair.py" tar.txt
           grep -q "tests/e2e/quickstart.sh" tar.txt
           grep -q "usr/share/doc/op-mavlink/INTEGRATION.md" deb.txt
